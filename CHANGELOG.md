@@ -6,6 +6,10 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.22] - 2026-11-28
+### Fixed
+- `LSF_ALLOW_TRUSTLINE_LOCKING` was 0x20000000, which is `lsfDisallowIncomingTrustline`. The XLS-85 flag `lsfAllowTrustLineLocking` is 0x40000000. The RLUSD escrow availability check now tests the right flag. No visible change today: `/fees` still reports `rlusd_escrow_available: false` (T67)
+
 ## [7.0.21] - 2026-11-24
 ### Added
 - `POST /enterprise/testnet/fund`: a signed-in account can top up its buyer and worker addresses with free testnet XRP (max 6 top-ups per account per day) before running a testnet escrow from the dashboard (T65, T66)

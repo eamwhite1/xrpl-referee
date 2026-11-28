@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.21"
+APP_VERSION = "7.0.22"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -3844,10 +3844,11 @@ RLUSD_ISSUER   = "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De"
 RLUSD_CURRENCY = "RLUSD"
 RLUSD_HEX      = "524C555344000000000000000000000000000000"
 
-# lsfAllowTrustLineLocking (0x20000000) — issuer must set this for XLS-85 token escrow to work.
+# lsfAllowTrustLineLocking (0x40000000) — issuer must set this for XLS-85 token escrow to work.
+# Note: 0x20000000 is lsfDisallowIncomingTrustline, a different flag.
 # Ripple has not yet enabled it on the RLUSD issuer account (checked live; not enabled as of 28 Oct 2026).
 # We cache the result for 1 hour so we're not polling the ledger on every escrow request.
-LSF_ALLOW_TRUSTLINE_LOCKING = 0x20000000
+LSF_ALLOW_TRUSTLINE_LOCKING = 0x40000000
 _rlusd_escrow_supported_cache: dict = {"value": None, "checked_at": 0}
 RLUSD_ESCROW_CACHE_TTL = 3600  # seconds
 
