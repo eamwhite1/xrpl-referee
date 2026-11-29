@@ -40,16 +40,16 @@ def test_t23_domain_normalisation():
 # ---------------------------------------------------------------------------
 
 def test_t24_version():
-    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.23."""
+    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.24."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     from referee import APP_VERSION
-    assert APP_VERSION == "7.0.23", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.23"
+    assert APP_VERSION == "7.0.24", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.24"
     server_json_path = os.path.join(repo_root, "server.json")
     if os.path.exists(server_json_path):
         with open(server_json_path) as f:
             sj = json.load(f)
-        assert sj["version"] == "7.0.23", f"server.json version={sj['version']!r}, expected 7.0.23"
+        assert sj["version"] == "7.0.24", f"server.json version={sj['version']!r}, expected 7.0.24"
 
 
 # ---------------------------------------------------------------------------
@@ -1937,3 +1937,47 @@ def test_t72_signer_check_refunds_a_wiped_signer_and_updates_status(monkeypatch)
 
 async def _coro(v):
     return v
+
+
+# ---------------------------------------------------------------------------
+# v7.0.24 — x402 discovery metadata (T73-T74)
+# ---------------------------------------------------------------------------
+def _fresh_openapi():
+    R._openapi_cache.clear()
+    return R.app.openapi()
+
+
+def test_t73_openapi_carries_x402_discovery_metadata():
+    s = _fresh_openapi()
+    info = s["info"]
+    assert 0 < len(info["x-guidance"]) < 600 and "POST /audit" in info["x-guidance"]
+    assert info["contact"]["email"] == "hello@cryptovault.co.uk"
+    for path in ("/audit", "/escrow/generate"):
+        op = s["paths"][path]["post"]
+        assert "402" in op["responses"], path
+        assert op["x-payment-info"] == {"price": {"mode": "fixed", "currency": "USD", "amount": "0.100000"},
+                                        "protocols": [{"x402": {}}]}, path
+    assert "$0.25" in s["paths"]["/audit"]["post"]["description"]
+    free = [(p, m) for p, v in s["paths"].items() for m, op in v.items() if isinstance(op, dict) and op.get("security") == []]
+    assert len(free) >= 30, len(free)
+    # nothing that needs a login or takes payment is marked free
+    assert not [p for p, m in free if p.startswith("/enterprise") or p.startswith("/admin") or m != "get"]
+    assert not any(p in ("/audit", "/escrow/generate") for p, m in free)
+
+
+def test_t74_unpaid_probe_gets_402_before_body_validation(env, monkeypatch):
+    async def fee(premium=False):
+        return 0.25
+    monkeypatch.setattr(R, "get_required_fee_xrp", fee)
+    r = env.client.post("/audit", json={})
+    assert r.status_code == 402, r.text
+    assert r.headers.get("payment-required") and r.headers.get("x-payment-required")
+    r = env.client.post("/audit", content=b"")
+    assert r.status_code == 402
+    r = env.client.post("/escrow/generate", json={})
+    assert r.status_code == 402 and r.headers.get("payment-required")
+    # a request that carries a payment credential is not intercepted: it reaches normal validation
+    r = env.client.post("/audit", json={}, headers={"PAYMENT-SIGNATURE": "abc"})
+    assert r.status_code == 422
+    r = env.client.post("/escrow/generate", json={"unknown_field": 1})
+    assert r.status_code == 422

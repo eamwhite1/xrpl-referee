@@ -6,6 +6,12 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.24] - 2026-11-29
+### Added
+- `GET /openapi.json` now carries x402 discovery metadata: `info.x-guidance` (under 600 characters), `info.contact.email`, a `402` response and `x-payment-info` (fixed, USD 0.10, x402) on `POST /audit` and `POST /escrow/generate`, and `security: []` on 30+ free read operations (T73)
+### Changed
+- An unpaid `POST /audit` (no payment header, no `fee_hash`) now returns the x402 402 before body validation, so a probe with an empty body gets 402 instead of 422. An empty probe of `POST /escrow/generate` does the same. Requests that carry a payment credential, and non-empty `/escrow/generate` bodies, are validated as before (T74)
+
 ## [7.0.23] - 2026-11-29
 ### Fixed (testnet only; mainnet behaviour is unchanged)
 - A failed testnet EscrowFinish (for example `actNotFound` after a testnet reset) now leaves the vault `RELEASING` with `auto_finish_error`, instead of `LOCKED`/`RELEASED` with no release hash. A new sweep retries testnet vaults that passed and have no release transaction, every few minutes with no attempt cap, until CancelAfter. The retry only calls the release, so it never consumes a worker attempt (T68)

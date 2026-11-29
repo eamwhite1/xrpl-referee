@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.23"
+APP_VERSION = "7.0.24"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -245,6 +245,50 @@ app = FastAPI(
 
 _openapi_cache: dict = {}
 
+_OPENAPI_GUIDANCE = (
+    "Start with POST /audit: verify any deliverable against a task spec for $0.10 (x402 on the XRPL, or USDC on Base). "
+    "To try everything free on the XRPL Testnet, use the create_testnet_wallet and try_testnet_demo MCP tools "
+    "(or POST /testnet/wallet and POST /testnet/demo). For escrow, use hire_and_pay (MCP) or POST /escrow/generate, "
+    "then submit the work to POST /evaluate. Live fees: GET /fees. Guide: https://agenttrustxrpl.com/llms.txt"
+)
+_OPENAPI_CONTACT_EMAIL = "hello@cryptovault.co.uk"
+_OPENAPI_PAID_OPS = {
+    ("/audit", "post"): "Standard audit $0.10 (premium consensus option $0.25). Unpaid requests receive an x402 402 response.",
+    ("/escrow/generate", "post"): "Escrow creation fee $0.10 on mainnet (free on the Testnet and for the first free escrows). Unpaid requests receive an x402 402 response.",
+}
+_OPENAPI_FREE_GETS = (
+    "/", "/health", "/status", "/fees", "/robots.txt", "/xrp/price", "/playground", "/stats",
+    "/jobs", "/marketplace/jobs", "/marketplace/skills", "/nft/issuers", "/wallet/score/", "/wallet/sanctions/",
+    "/gleif/xrpl-lookup", "/domain/preview", "/kyc/status/", "/mcp/core", "/mcp/server-card", "/testnet/try/",
+    "/.well-known/",
+)
+
+
+def _apply_discovery_metadata(schema: dict) -> None:
+    """Additive OpenAPI metadata for x402 discovery. No behaviour change."""
+    info = schema.setdefault("info", {})
+    info["x-guidance"] = _OPENAPI_GUIDANCE
+    info.setdefault("contact", {"name": "AgentTrust", "email": _OPENAPI_CONTACT_EMAIL})
+    for (path, method), note in _OPENAPI_PAID_OPS.items():
+        op = schema.get("paths", {}).get(path, {}).get(method)
+        if not op:
+            continue
+        op["description"] = (op.get("description") or "").rstrip() + ("\n\n" if op.get("description") else "") + note
+        op.setdefault("responses", {})["402"] = {
+            "description": "Payment Required. x402 challenge in the PAYMENT-REQUIRED header and the JSON body.",
+            "content": {"application/json": {"schema": {"type": "object"}}},
+        }
+        op["x-payment-info"] = {
+            "price": {"mode": "fixed", "currency": "USD", "amount": "0.100000"},
+            "protocols": [{"x402": {}}],
+        }
+    for path, item in schema.get("paths", {}).items():
+        op = item.get("get")
+        if op is None or "security" in op:
+            continue
+        if path == "/" or any(path.startswith(pre) for pre in _OPENAPI_FREE_GETS if pre != "/"):
+            op["security"] = []
+
 def _custom_openapi():
     global _openapi_cache
     if _openapi_cache:
@@ -265,6 +309,7 @@ def _custom_openapi():
             "description": "x402 tx hash header for paid endpoints. Omit to receive a 402 with payment instructions.",
         },
     })
+    _apply_discovery_metadata(schema)
     _openapi_cache = schema
     return schema
 
@@ -9216,7 +9261,60 @@ async def run_ai_audit(
 # ---------------------------------------------------------------------------
 # 13. STANDALONE AUDIT ENDPOINT
 # ---------------------------------------------------------------------------
-@app.post("/audit")
+_PAYMENT_CREDENTIAL_HEADERS = ("payment-signature", "x-payment", "x-payment-hash", "x-reviewer-token")
+
+
+async def _raise_audit_payment_required(is_premium: bool) -> None:
+    fee_xrp = await get_required_fee_xrp(premium=is_premium)
+    fee_usd = PREMIUM_FEE_USD if is_premium else MIN_FEE_USD
+    fee_usdc = PREMIUM_FEE_USD if is_premium else MIN_FEE_USDC
+    tier_label = "Premium consensus audit (Gemini Flash + Pro)" if is_premium else "Standard audit"
+    _raise_402(
+        "/audit",
+        f"{tier_label} — payment required. Option 1: Send {fee_xrp:.6g} XRP (≈${fee_usd:.2f}) to {PROTOCOL_WALLET} on the XRPL. "
+        f"Option 2: Send ${fee_usdc:.2f} USDC to {BASE_WALLET_ADDRESS or '(not configured)'} on Base (chain 8453). "
+        "Include the transaction hash as the X-PAYMENT header (or fee_hash body field). "
+        "Or provide a PAYMENT-SIGNATURE header (x402 v2 XRPL presigned flow).",
+        min_xrp=fee_xrp,
+    )
+
+
+async def _request_json_body(request: Request) -> dict:
+    try:
+        raw = await request.body()
+        data = json.loads(raw) if raw and raw.strip() else {}
+    except Exception:
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+async def _probe_402_audit(request: Request):
+    """A request with no payment credential gets the x402 402 first, before body validation can answer 422."""
+    if any(request.headers.get(h) for h in _PAYMENT_CREDENTIAL_HEADERS):
+        return
+    data = await _request_json_body(request)
+    if data.get("fee_hash"):
+        return
+    await _raise_audit_payment_required(bool(data.get("require_consensus")))
+
+
+async def _probe_402_generate(request: Request):
+    """An empty probe of POST /escrow/generate with no payment credential gets the 402 (a real request is unaffected)."""
+    if any(request.headers.get(h) for h in _PAYMENT_CREDENTIAL_HEADERS):
+        return
+    if await _request_json_body(request):
+        return
+    fee_xrp = await get_required_fee_xrp()
+    _raise_402(
+        "/escrow/generate",
+        f"Escrow creation fee ${MIN_FEE_USD:.2f} ({fee_xrp:.6g} XRP) on mainnet — payment required. Free on the Testnet "
+        f"(network='testnet') and for the first free escrows. Send the fee, then include its transaction hash as fee_hash, "
+        "or provide a PAYMENT-SIGNATURE header (x402 v2 XRPL presigned flow).",
+        min_xrp=fee_xrp,
+    )
+
+
+@app.post("/audit", dependencies=[Depends(_probe_402_audit)])
 async def standalone_audit(
     req: StandaloneAuditRequest,
     x_payment_hash: Optional[str] = Header(None),
@@ -9229,18 +9327,7 @@ async def standalone_audit(
     fee_hash = (req.fee_hash or x_payment_hash or x_payment or "").strip()
     is_premium = bool(req.require_consensus)
     if not fee_hash and not x_reviewer_token and not payment_signature:
-        fee_xrp = await get_required_fee_xrp(premium=is_premium)
-        fee_usd = PREMIUM_FEE_USD if is_premium else MIN_FEE_USD
-        fee_usdc = PREMIUM_FEE_USD if is_premium else MIN_FEE_USDC
-        tier_label = "Premium consensus audit (Gemini Flash + Pro)" if is_premium else "Standard audit"
-        _raise_402(
-            "/audit",
-            f"{tier_label} — payment required. Option 1: Send {fee_xrp:.6g} XRP (≈${fee_usd:.2f}) to {PROTOCOL_WALLET} on the XRPL. "
-            f"Option 2: Send ${fee_usdc:.2f} USDC to {BASE_WALLET_ADDRESS or '(not configured)'} on Base (chain 8453). "
-            "Include the transaction hash as the X-PAYMENT header (or fee_hash body field). "
-            "Or provide a PAYMENT-SIGNATURE header (x402 v2 XRPL presigned flow).",
-            min_xrp=fee_xrp,
-        )
+        await _raise_audit_payment_required(is_premium)
 
     audit_id = f"audit-{(fee_hash or 'reviewer')[:16].lower()}"
     fee_result = await verify_fee_payment(fee_hash=fee_hash, escrow_id=audit_id, db=db, resource="/audit", reviewer_token=x_reviewer_token, payment_signature=payment_signature, allow_free_tier=False)
@@ -9424,7 +9511,7 @@ def _ai_off_allowed(req) -> bool:
     return bool(crits) and all(isinstance(c, dict) and c.get("type") == "code" and c.get("gate") for c in crits)
 
 
-@app.post("/escrow/generate")
+@app.post("/escrow/generate", dependencies=[Depends(_probe_402_generate)])
 async def generate_escrow(req: EscrowSetupRequest, request: Request, db: Session = Depends(get_db), x_reviewer_token: Optional[str] = Header(None), payment_signature: Optional[str] = Header(None, alias="PAYMENT-SIGNATURE"), response: Response = None):
     existing = db.query(EscrowVault).filter(EscrowVault.escrow_id == req.escrow_id).first()
     if existing:
