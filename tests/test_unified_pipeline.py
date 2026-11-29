@@ -40,16 +40,16 @@ def test_t23_domain_normalisation():
 # ---------------------------------------------------------------------------
 
 def test_t24_version():
-    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.27."""
+    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.28."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     from referee import APP_VERSION
-    assert APP_VERSION == "7.0.27", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.27"
+    assert APP_VERSION == "7.0.28", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.28"
     server_json_path = os.path.join(repo_root, "server.json")
     if os.path.exists(server_json_path):
         with open(server_json_path) as f:
             sj = json.load(f)
-        assert sj["version"] == "7.0.27", f"server.json version={sj['version']!r}, expected 7.0.27"
+        assert sj["version"] == "7.0.28", f"server.json version={sj['version']!r}, expected 7.0.28"
 
 
 # ---------------------------------------------------------------------------
@@ -2200,3 +2200,51 @@ def test_t86_well_known_routes_are_in_openapi_as_free_and_allowed_in_robots(env)
         assert spec["paths"][p]["get"]["security"] == [], p
     robots = env.client.get("/robots.txt").text
     assert "Allow: /.well-known/x402" in robots and "Allow: /.well-known/trustline-merchant.txt" in robots
+
+
+# ---------------------------------------------------------------------------
+# v7.0.28 — testnet PASS tells the agent the next step: do it for real (T87-T89)
+# ---------------------------------------------------------------------------
+def _post_evaluate(env, eid, token, work):
+    return env.client.post("/evaluate", json={"escrow_id": eid, "work": work, "evaluate_token": token})
+
+
+def test_t87_testnet_pass_has_next_step_with_the_free_tier_tool_and_the_fees_count(env):
+    eid, token = seed_vault(env, network="testnet", source=None)
+    r = _post_evaluate(env, eid, token, TRY_GOOD)
+    assert r.status_code == 200, r.text
+    b = r.json()
+    assert b["verdict"] == "PASS" and b["network"] == "testnet"
+    ns = b["next_step"]
+    assert ns["title"] == "Ready for real XRP" and ns["docs"] == "https://agenttrustxrpl.com/llms.txt"
+    tools = [a["tool"] for a in ns["actions"]]
+    assert tools == ["register_wallet_free_tier", "fund_xrpl_wallet_via_coinbase"]
+    fees = env.client.get("/fees").json()
+    n = fees["free_tier"]["free_escrows"]
+    assert n == R.FREE_AUDIT_LIMIT and f"{n} free mainnet escrows" in ns["message"]
+    assert f"{n} free mainnet escrows" in ns["actions"][0]["why"]
+    text = json.dumps(ns).lower()
+    for banned in ("rlusd", "usdc", "smart escrow", "batch", "spend cap"):
+        assert banned not in text, banned
+    # both tools exist under exactly those names on the MCP server
+    import mcp_server
+    for name in ("register_wallet_free_tier", "fund_xrpl_wallet_via_coinbase"):
+        assert hasattr(mcp_server, name), name
+
+
+def test_t88_mainnet_pass_and_any_fail_get_no_next_step(env):
+    eid, token = seed_vault(env, network="mainnet", source=None)
+    b = _post_evaluate(env, eid, token, TRY_GOOD).json()
+    assert b["verdict"] == "PASS" and b["network"] == "mainnet" and "next_step" not in b
+    eid, token = seed_vault(env, network="testnet", source=None)
+    b = _post_evaluate(env, eid, token, "hello").json()
+    assert b["verdict"] == "FAIL" and "next_step" not in b
+
+
+def test_t89_the_try_sandbox_pass_has_next_step_and_a_fail_does_not(env):
+    sid, eid = seed_try_session(env)
+    ok = submit(env, sid, TRY_GOOD, False).json()
+    assert ok["verdict"] == "PASS" and ok["next_step"]["actions"][0]["tool"] == "register_wallet_free_tier"
+    sid, eid = seed_try_session(env)
+    bad = submit(env, sid, "hello", False).json()
+    assert bad["verdict"] == "FAIL" and "next_step" not in bad
