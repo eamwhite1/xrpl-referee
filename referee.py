@@ -1440,6 +1440,16 @@ def _build_agent_card():
         for t in _server_card_tools_cache
         if t["name"] not in _A2A_CARD_EXCLUDED_SKILLS
     ]
+    if os.getenv("X402_ARBITER_ENABLED", "") == "1" and os.getenv("X402_ARBITER_SEED"):
+        # Listed only while the operator has the arbiter switched on, so the card never advertises a route that answers 503.
+        skills.append({
+            "id": "x402_arbiter", "name": "X402 Auth-Capture Arbiter (pre-release)",
+            "description": ("Capture authorizer for x402 auth-capture escrows on the XRP Ledger. Pre-release: XRPL Testnet first, XRP only, "
+                            "full capture only. Holds the escrow preimage, checks the seller's signed delivery against code gates (and "
+                            "optional AI criteria) and releases the escrow on PASS; otherwise the escrow refunds at CancelAfter. "
+                            "Base URL https://mcp.cryptovault.co.uk/x402/arbiter"),
+            "tags": ["x402", "escrow", "xrpl", "verification"],
+            "examples": ["Use the AgentTrust arbiter as captureAuthorizer so I only pay my seller after the delivery passes my checks."]})
     return {
         "schemaVersion": "1.0",
         "name": "AgentTrust",
