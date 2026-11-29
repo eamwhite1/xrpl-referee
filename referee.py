@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.27"
+APP_VERSION = "7.0.28"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -11732,10 +11732,44 @@ async def evaluate_work(req: AuditRequest, request: Request = None, db: Session 
             "message": "This escrow is already being evaluated. Wait for that result, then submit again if needed.",
         })
     try:
-        return await _evaluate_work_inner(req, request, db)
+        result = await _evaluate_work_inner(req, request, db)
+        return _add_testnet_pass_next_step(result, db, req.escrow_id)
     finally:
         if claimed:
             _release_evaluation(req.escrow_id)
+
+
+def _mainnet_next_step() -> dict:
+    """The one next step after a testnet PASS: do it for real. The free escrow count is the same setting /fees reports."""
+    return {
+        "title": "Ready for real XRP",
+        "message": f"That was testnet. New agent wallets get {FREE_AUDIT_LIMIT} free mainnet escrows, each including the AI check.",
+        "actions": [
+            {"tool": "register_wallet_free_tier", "why": f"claim {FREE_AUDIT_LIMIT} free mainnet escrows for your wallet"},
+            {"tool": "fund_xrpl_wallet_via_coinbase", "why": "buy XRP for the wallet if it holds none"},
+        ],
+        "docs": "https://agenttrustxrpl.com/llms.txt",
+    }
+
+
+def _add_testnet_pass_next_step(result, db, escrow_id: str):
+    """Testnet PASS only: add next_step. Mainnet and FAIL responses are returned unchanged."""
+    if not isinstance(result, dict):
+        return result
+    verdict = result.get("verdict")
+    if isinstance(verdict, dict):
+        verdict = verdict.get("verdict")
+    if verdict != "PASS":
+        return result
+    network = result.get("network")
+    if not network:
+        try:
+            network = db.query(EscrowVault.network).filter(EscrowVault.escrow_id == escrow_id).scalar()
+        except Exception:
+            network = None
+    if network == "testnet":
+        result["next_step"] = _mainnet_next_step()
+    return result
 
 
 async def _evaluate_work_inner(req: AuditRequest, request: Request, db: Session):
@@ -17948,6 +17982,8 @@ async def run_testnet_flow(
         if release_hash:
             result["release_tx_hash"]      = release_hash
             result["release_explorer_url"] = release_explorer_url
+            if result["verdict"] == "PASS":
+                result["next_step"] = _mainnet_next_step()
         else:
             result["release_status"] = "pending"
             result["poll_url"]       = poll_url
@@ -18403,6 +18439,7 @@ async def testnet_try_submit(request: Request, sid: str, body: dict = Body(defau
         "note": "Test XRP on XRPL Testnet — no real value.",
     }
     if final_verdict == "PASS":
+        resp["next_step"] = _mainnet_next_step()
         resp["release_tx_hash"] = release_hash
         resp["release_explorer_url"] = f"https://testnet.xrpl.org/transactions/{release_hash}" if release_hash else None
         resp["release_status"] = "released" if release_hash else "pending"
