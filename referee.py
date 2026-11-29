@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.22"
+APP_VERSION = "7.0.23"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -163,6 +163,7 @@ async def _lifespan(app):
         asyncio.create_task(_ofac_refresh_loop())
         asyncio.create_task(_check_gemini_models())
         asyncio.create_task(_gemini_schema_selftest())
+        asyncio.create_task(_testnet_maintenance_loop())
         asyncio.create_task(_prime_server_card_cache())
         # Single unified hourly DB window — all background DB work runs here sequentially.
         # Replaces separate enterprise + escrow pollers (which were being started as
@@ -656,11 +657,23 @@ def _compute_next_sweep_due(db) -> Optional[datetime]:
     # Sweep 2: RELEASING stuck — due 10 min after updated_at
     row = db.execute(_text(
         "SELECT MIN(updated_at) FROM escrow_vault WHERE status = 'RELEASING' "
+        "AND (network IS NULL OR network <> 'testnet') "
         "AND release_tx_hash IS NULL AND (release_attempts IS NULL OR release_attempts < 5)"
     )).fetchone()
     if row and row[0]:
         t = row[0] if row[0].tzinfo else row[0].replace(tzinfo=timezone.utc)
         results.append(t + timedelta(minutes=10))
+
+    # Sweep 2T: testnet vaults with a PASS and no release hash yet — due a few minutes after the last attempt
+    row = db.execute(_text(
+        "SELECT MIN(updated_at) FROM escrow_vault WHERE network = 'testnet' "
+        "AND status IN ('LOCKED','RELEASED','RELEASING') AND (delivery_status = 'RELEASED' OR status = 'RELEASING') "
+        "AND release_tx_hash IS NULL AND auto_finish_hash IS NULL AND escrow_sequence IS NOT NULL "
+        "AND (cancel_after_ts IS NULL OR cancel_after_ts > :now)"
+    ), {"now": now}).fetchone()
+    if row and row[0]:
+        t = row[0] if row[0].tzinfo else row[0].replace(tzinfo=timezone.utc)
+        results.append(t + timedelta(minutes=TESTNET_RELEASE_RETRY_MIN))
 
     # Sweep 3: CHALLENGED stuck review — due 10 min after challenge_review_started_at
     row = db.execute(_text(
@@ -691,6 +704,24 @@ def _compute_next_sweep_due(db) -> Optional[datetime]:
         results.append(t)
 
     return min(results) if results else None
+
+
+def _testnet_release_candidates(db, now):
+    """Testnet vaults that passed but have no release transaction. Retried until CancelAfter.
+    Only auto_finish_escrow is called, so a retry never consumes a worker attempt."""
+    return db.query(EscrowVault).filter(
+        EscrowVault.network == "testnet",
+        EscrowVault.status.in_(["LOCKED", "RELEASED", "RELEASING"]),
+        or_(EscrowVault.delivery_status == "RELEASED", EscrowVault.status == "RELEASING"),
+        EscrowVault.release_tx_hash == None,
+        EscrowVault.auto_finish_hash == None,
+        EscrowVault.escrow_sequence != None,
+        EscrowVault.condition != None,
+        EscrowVault.fulfillment != None,
+        EscrowVault.updated_at != None,
+        EscrowVault.updated_at <= now - timedelta(minutes=TESTNET_RELEASE_RETRY_MIN),
+        or_(EscrowVault.cancel_after_ts == None, EscrowVault.cancel_after_ts > now),
+    ).all()
 
 
 async def _release_sweep_loop():
@@ -737,6 +768,7 @@ async def _release_sweep_loop():
                     # --- Sweep 2: stuck RELEASING retry ---
                     stuck = _db.query(EscrowVault).filter(
                         EscrowVault.status == "RELEASING",
+                        or_(EscrowVault.network == None, EscrowVault.network != "testnet"),
                         EscrowVault.release_tx_hash == None,
                         EscrowVault.updated_at != None,
                         EscrowVault.updated_at <= _now - timedelta(minutes=10),
@@ -754,6 +786,19 @@ async def _release_sweep_loop():
                                 logger.warning(f"[sweep] retrying auto_finish for stuck {_v.escrow_id}")
                         except Exception as _se:
                             logger.error(f"[sweep] RELEASING retry error for {_v.escrow_id}: {_se}")
+
+                    # --- Sweep 2T: testnet releases that failed (or never ran), retried until CancelAfter ---
+                    for _v in _testnet_release_candidates(_db, _now):
+                        try:
+                            _fulfillment = decrypt_fulfillment(_v.fulfillment)
+                            asyncio.create_task(auto_finish_escrow(
+                                _v.escrow_id, _v.escrow_sequence,
+                                _v.escrow_owner or _v.buyer_address,
+                                _fulfillment, _v.condition, _v.worker_address or "", SessionLocal,
+                            ))
+                            logger.warning(f"[sweep] retrying testnet release for {_v.escrow_id}")
+                        except Exception as _se:
+                            logger.error(f"[sweep] testnet release retry error for {_v.escrow_id}: {_se}")
 
                     # --- Sweep 3: stuck CHALLENGED review re-queue ---
                     _stale_cutoff = _now - timedelta(minutes=10)
@@ -929,6 +974,7 @@ async def _hourly_db_window():
                 with SessionLocal() as _hw_db:
                     stuck_releasing = _hw_db.query(EscrowVault).filter(
                         EscrowVault.status == "RELEASING",
+                        or_(EscrowVault.network == None, EscrowVault.network != "testnet"),
                         EscrowVault.release_tx_hash == None,
                         EscrowVault.updated_at != None,
                         EscrowVault.updated_at <= _now_hw - timedelta(minutes=10),
@@ -1184,6 +1230,12 @@ def health_check():
         "ofac_stale": ofac_age_s is None or ofac_age_s > 172800,
         "sanctions_source": "ofac_sdn_xml",
         "commit": os.getenv("RENDER_GIT_COMMIT", "unknown"),
+        "testnet_signer": _testnet_signer_state["status"],
+        "testnet_sponsor": {
+            "status": _testnet_sponsor_state["status"],
+            "address": _testnet_sponsor_state["address"] or (_sponsor_wallet().address if _sponsor_wallet() else None),
+            "balance_xrp": _testnet_sponsor_state["balance_xrp"],
+        },
         "free_ai": {
             "enabled": os.getenv("TRY_AI_ENABLED", "true").lower() == "true",
             "calls_today": _free_ai_calls_today_view(),
@@ -5176,7 +5228,7 @@ async def auto_finish_escrow(
                     vault.released_at = datetime.fromtimestamp(_close_int + 946684800, tz=timezone.utc)
                 else:
                     vault.released_at = datetime.now(timezone.utc)
-                if vault.status == "RELEASING":
+                if vault.status == "RELEASING" or (_af_network == "testnet" and vault.status == "LOCKED"):
                     prev = vault.status
                     vault.status = "RELEASED"
                     _wh_payload, _wh_url = _build_webhook_payload(vault, prev, vault.release_tx_hash)
@@ -5208,7 +5260,24 @@ async def auto_finish_escrow(
                 attempts = (vault.release_attempts or 0) + 1
                 vault.release_attempts = attempts
                 err_str = str(e).upper()
-                if "TECNO_TARGET" in err_str or "TECNO_ENTRY" in err_str:
+                _gone = "TECNO_TARGET" in err_str or "TECNO_ENTRY" in err_str
+                if getattr(vault, "network", None) == "testnet" and not _gone:
+                    # Testnet resets wipe accounts, so a failed EscrowFinish is retried until CancelAfter makes it
+                    # impossible. This never touches submission_count: a retry does not cost the worker an attempt.
+                    _now_tn = datetime.now(timezone.utc)
+                    _ca = vault.cancel_after_ts
+                    if _ca is not None and _ca.tzinfo is None:
+                        _ca = _ca.replace(tzinfo=timezone.utc)
+                    if _ca is not None and _now_tn >= _ca:
+                        logger.error(f"❌ AUTO-FINISH (testnet): {escrow_id} is past CancelAfter — no more retries")
+                    elif not vault.release_tx_hash:
+                        if vault.status in ("LOCKED", "RELEASED"):
+                            vault.status = "RELEASING"
+                        vault.updated_at = _now_tn
+                        _note_sweep_due(_now_tn + timedelta(minutes=TESTNET_RELEASE_RETRY_MIN))
+                        logger.warning(f"⚠️ AUTO-FINISH (testnet) failed for {escrow_id}; will retry: {str(e)[:120]}")
+                    db.commit()
+                elif _gone:
                     logger.error(f"❌ AUTO-FINISH: escrow {escrow_id} gone from ledger (tecNO_TARGET/tecNO_ENTRY) — scanning tx history")
                     seq = vault.escrow_sequence
                     if seq and vault.buyer_address:
@@ -16913,13 +16982,9 @@ async def _testnet_fund_address(address: str) -> dict:
                 return {"address": address, "funded": False, "balance_xrp": bal}
     except Exception:
         pass
-    async with httpx.AsyncClient(timeout=30.0) as fc:
-        fr = await fc.post("https://faucet.altnet.rippletest.net/accounts", json={"destination": address},
-                           headers={"Content-Type": "application/json"})
-    if fr.status_code >= 400:
-        raise HTTPException(status_code=502, detail={"error": "faucet_unavailable"})
-    data = fr.json()
-    return {"address": address, "funded": True, "balance_xrp": data.get("amount", data.get("balance"))}
+    if not await _fund_testnet_wallet(address, TESTNET_SPONSOR_BUYER_XRP):
+        raise _funding_failed_http(_faucet_retry_after())
+    return {"address": address, "funded": True, "balance_xrp": TESTNET_SPONSOR_BUYER_XRP}
 
 
 class FundTestnetRequest(BaseModel):
@@ -16974,47 +17039,18 @@ async def testnet_wallet(request: Request):
         raise HTTPException(status_code=429, detail={"error": "wallet_limit_reached", "reason": "20 testnet wallets per IP per day"})
     _testnet_wallet_counter[day_key] = count + 1
 
-    seed = _kp.generate_seed()
-    pub, _ = _kp.derive_keypair(seed)
-    address = _kp.derive_classic_address(pub)
-
-    balance: object = "faucet_unavailable"
-    funded_address = address
-    faucet_error = None
-    try:
-        async with httpx.AsyncClient(timeout=30.0) as _fc:
-            fr = await _fc.post(
-                "https://faucet.altnet.rippletest.net/accounts",
-                json={"destination": address},
-                headers={"Content-Type": "application/json"},
-            )
-        data = fr.json()
-        funded_address = (
-            data.get("account", {}).get("classicAddress")
-            or data.get("account", {}).get("address")
-            or address
-        )
-        balance = data.get("amount", data.get("balance", "unknown"))
-    except Exception as _e:
-        faucet_error = str(_e)
-
-    result = {
-        "address": funded_address,
-        "seed": seed,
-        "balance_xrp": balance,
+    w = await _create_funded_testnet_wallet()
+    return {
+        "address": w["address"],
+        "seed": w["seed"],
+        "balance_xrp": w["balance_xrp"],
         "network": "testnet",
         "warning": "Save this seed immediately. AgentTrust never stores testnet seeds.",
         "next_step": (
-            f"Call POST /escrow/generate with network='testnet' and buyer_address='{funded_address}' "
+            f"Call POST /escrow/generate with network='testnet' and buyer_address='{w['address']}' "
             "to create a testnet escrow — no real XRP, no fees."
         ),
     }
-    if faucet_error:
-        result["faucet_error"] = (
-            f"Faucet request failed ({faucet_error}). "
-            "Fund manually at https://faucet.altnet.rippletest.net/accounts"
-        )
-    return result
 
 
 # ---------------------------------------------------------------------------
@@ -17033,15 +17069,200 @@ _DEMO_WORK  = (
 )
 
 
+_faucet_next_ok_ts: float = 0.0   # the public faucet rate-limits to ~1 request / 5 min / IP; do not hammer it
+
+
+def _faucet_retry_after() -> int:
+    """Seconds a caller should wait before trying again."""
+    return int(max(30, min(600, _faucet_next_ok_ts - time.time()))) if _faucet_next_ok_ts > time.time() else 60
+
+
 async def _faucet_fund(addr: str, timeout: float = 30.0) -> bool:
-    """Fund a testnet wallet via the faucet. Returns True on success."""
+    """Fund a testnet wallet via the faucet. Returns True on success. A 429 starts a back-off."""
+    global _faucet_next_ok_ts
     try:
         async with httpx.AsyncClient(timeout=timeout) as _fc:
             r = await _fc.post(_FAUCET_URL, json={"destination": addr},
                                headers={"Content-Type": "application/json"})
-            return r.status_code < 300
+        if r.status_code == 429:
+            try:
+                _ra = int(r.headers.get("Retry-After", "300"))
+            except Exception:
+                _ra = 300
+            _faucet_next_ok_ts = time.time() + max(60, min(_ra, 900))
+            logger.warning("Testnet faucet rate-limited (429); backing off %ss", int(_faucet_next_ok_ts - time.time()))
+            return False
+        return r.status_code < 300
     except Exception:
         return False
+
+
+# ---------------------------------------------------------------------------
+# Testnet funding: sponsor wallet first, public faucet as the fallback.
+# TESTNET_SPONSOR_SEED lives in the environment only and is never logged.
+# ---------------------------------------------------------------------------
+TESTNET_SPONSOR_SEED        = os.getenv("TESTNET_SPONSOR_SEED")
+TESTNET_SPONSOR_BUYER_XRP   = 50
+TESTNET_SPONSOR_WORKER_XRP  = 15
+TESTNET_SPONSOR_KEEP_XRP    = 25      # the sponsor never pays out below this balance
+TESTNET_SPONSOR_LOW_XRP     = 500     # the scheduled job asks the faucet for more below this
+TESTNET_SPONSOR_DAILY_MAX   = int(os.getenv("TESTNET_SPONSOR_DAILY_MAX", "400"))
+TESTNET_SIGNER_MIN_XRP      = 20.0
+TESTNET_MAINT_INTERVAL_S    = 1800
+TESTNET_RELEASE_RETRY_MIN   = 3
+
+_testnet_signer_state  = {"status": "unknown", "balance_xrp": None, "checked_at": None}
+_testnet_sponsor_state = {"address": None, "balance_xrp": None, "status": "unknown", "checked_at": None}
+_testnet_sponsor_daily = {"day": None, "count": 0}
+_sponsor_lock = asyncio.Lock()
+_sponsor_wallet_cache: dict = {}
+
+
+def _sponsor_wallet():
+    if not TESTNET_SPONSOR_SEED:
+        return None
+    if "w" not in _sponsor_wallet_cache:
+        try:
+            _sponsor_wallet_cache["w"] = Wallet.from_seed(TESTNET_SPONSOR_SEED)
+            _testnet_sponsor_state["address"] = _sponsor_wallet_cache["w"].address
+        except Exception:
+            logger.error("TESTNET_SPONSOR_SEED is set but not a valid seed")
+            _sponsor_wallet_cache["w"] = None
+    return _sponsor_wallet_cache["w"]
+
+
+async def _testnet_balance_xrp(client, address: str):
+    """Balance in XRP, 0.0 when the account does not exist, None when the ledger could not be asked."""
+    try:
+        r = await client.request(AccountInfo(account=address, ledger_index="validated"))
+    except Exception:
+        return None
+    if "account_data" in r.result:
+        return int(r.result["account_data"]["Balance"]) / 1_000_000
+    if r.result.get("error") == "actNotFound":
+        return 0.0
+    return None
+
+
+async def _sponsor_pay(addr: str, xrp: float) -> bool:
+    """Plain Payment from the sponsor. False (never raises) when unconfigured, low, capped or failed."""
+    from xrpl.models.transactions import Payment
+    w = _sponsor_wallet()
+    if not w:
+        return False
+    today = datetime.utcnow().date()
+    if _testnet_sponsor_daily["day"] != today:
+        _testnet_sponsor_daily.update({"day": today, "count": 0})
+    if _testnet_sponsor_daily["count"] >= TESTNET_SPONSOR_DAILY_MAX:
+        logger.warning("Testnet sponsor daily cap reached; using the faucet")
+        return False
+    async with _sponsor_lock:
+        client = AsyncJsonRpcClient(XRPL_TESTNET_URL)
+        try:
+            bal = await _testnet_balance_xrp(client, w.address)
+            _testnet_sponsor_state.update({"balance_xrp": bal, "checked_at": datetime.now(timezone.utc).isoformat()})
+            if bal is None or bal < xrp + TESTNET_SPONSOR_KEEP_XRP:
+                _testnet_sponsor_state["status"] = "low"
+                return False
+            tx = Payment(account=w.address, destination=addr, amount=str(int(xrp * 1_000_000)))
+            await async_submit_and_wait(tx, client, w)
+            _testnet_sponsor_daily["count"] += 1
+            _testnet_sponsor_state["status"] = "ok"
+            return True
+        except Exception as e:
+            logger.warning("Testnet sponsor payment failed: %s", type(e).__name__)
+            return False
+
+
+async def _fund_testnet_wallet(addr: str, sponsor_xrp: float) -> bool:
+    """Fund one testnet address: sponsor Payment first, the faucet only when the sponsor cannot."""
+    if await _sponsor_pay(addr, sponsor_xrp):
+        return True
+    if time.time() < _faucet_next_ok_ts:
+        return False                      # still backing off; do not hit the faucet
+    return await _faucet_fund(addr)
+
+
+async def _fund_testnet_pair(buyer_addr: str, worker_addr: str) -> dict:
+    """Fund buyer then worker, one at a time (the faucet allows one request at a time)."""
+    buyer_ok = await _fund_testnet_wallet(buyer_addr, TESTNET_SPONSOR_BUYER_XRP)
+    worker_ok = await _fund_testnet_wallet(worker_addr, TESTNET_SPONSOR_WORKER_XRP) if buyer_ok else False
+    return {"buyer": buyer_ok, "worker": worker_ok, "retry_after": _faucet_retry_after()}
+
+
+def _funding_failed_http(retry_after: int) -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        headers={"Retry-After": str(retry_after)},
+        detail={"error": "funding_failed", "retryable": True, "retry_after_seconds": retry_after,
+                "message": "The testnet could not fund the wallet just now. Try again shortly."},
+    )
+
+
+async def _create_funded_testnet_wallet() -> dict:
+    """A fresh testnet wallet that is funded and ready. Raises a retryable 503 when funding fails."""
+    import xrpl.core.keypairs as _kp
+    seed = _kp.generate_seed()
+    address = _kp.derive_classic_address(_kp.derive_keypair(seed)[0])
+    if not await _fund_testnet_wallet(address, TESTNET_SPONSOR_BUYER_XRP):
+        raise _funding_failed_http(_faucet_retry_after())
+    balance = await _testnet_balance_xrp(AsyncJsonRpcClient(XRPL_TESTNET_URL), address)
+    return {"address": address, "seed": seed, "secret": seed,
+            "balance_xrp": balance if balance else TESTNET_SPONSOR_BUYER_XRP, "network": "testnet"}
+
+
+async def _check_testnet_signer() -> None:
+    """The EscrowFinish signer is wiped by a testnet reset. Fund it again when it is missing or low."""
+    if not XRPL_TESTNET_SEED:
+        _testnet_signer_state.update({"status": "unconfigured", "balance_xrp": None})
+        return
+    addr = Wallet.from_seed(XRPL_TESTNET_SEED).address
+    client = AsyncJsonRpcClient(XRPL_TESTNET_URL)
+    bal = await _testnet_balance_xrp(client, addr)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if bal is None:
+        _testnet_signer_state["checked_at"] = now_iso      # ledger unreachable: change nothing
+        return
+    if bal < TESTNET_SIGNER_MIN_XRP:
+        logger.warning("Testnet release signer %s is unfunded (%.2f XRP). Funding it now.", addr, bal)
+        if await _fund_testnet_wallet(addr, 100):
+            await asyncio.sleep(6)
+            bal = await _testnet_balance_xrp(client, addr) or 0.0
+    ok = bal >= TESTNET_SIGNER_MIN_XRP
+    if not ok:
+        logger.warning("Testnet release signer %s still unfunded; will retry in %s s", addr, TESTNET_MAINT_INTERVAL_S)
+    _testnet_signer_state.update({"status": "ok" if ok else "unfunded", "balance_xrp": bal, "checked_at": now_iso})
+
+
+async def _top_up_sponsor() -> None:
+    """Keep the sponsor stocked from the faucet: one request, skipped while the faucet is backing off."""
+    w = _sponsor_wallet()
+    if not w:
+        _testnet_sponsor_state["status"] = "unconfigured"
+        return
+    client = AsyncJsonRpcClient(XRPL_TESTNET_URL)
+    bal = await _testnet_balance_xrp(client, w.address)
+    if bal is None:
+        return
+    if bal < TESTNET_SPONSOR_LOW_XRP and time.time() >= _faucet_next_ok_ts:
+        await _faucet_fund(w.address)
+        await asyncio.sleep(6)
+        bal = await _testnet_balance_xrp(client, w.address)
+        if bal is None:
+            return
+    _testnet_sponsor_state.update({"balance_xrp": bal, "checked_at": datetime.now(timezone.utc).isoformat(),
+                                   "status": "ok" if bal >= TESTNET_SPONSOR_BUYER_XRP + TESTNET_SPONSOR_KEEP_XRP else "low"})
+
+
+async def _testnet_maintenance_loop():
+    await asyncio.sleep(20)
+    while True:
+        for _job in (_check_testnet_signer, _top_up_sponsor):
+            try:
+                await _job()
+            except Exception as _e:
+                logger.warning("testnet maintenance %s failed: %s", _job.__name__, type(_e).__name__)
+        await asyncio.sleep(TESTNET_MAINT_INTERVAL_S)
 
 
 async def _wait_accounts_funded(client, addrs: list, timeout: float = 20.0, interval: float = 1.5) -> bool:
@@ -17125,12 +17346,9 @@ async def run_testnet_flow(
 
         # 2. Fund both wallets in parallel
         step = "faucet"
-        buyer_funded, worker_funded = await asyncio.gather(
-            _faucet_fund(buyer_addr),
-            _faucet_fund(worker_addr),
-        )
-        if not buyer_funded:
-            raise RuntimeError("faucet failed for buyer wallet")
+        _fr = await _fund_testnet_pair(buyer_addr, worker_addr)
+        if not _fr["buyer"]:
+            raise RuntimeError(f"funding failed for buyer wallet (retryable, retry in about {_fr['retry_after']}s)")
 
         # Wait for testnet ledger validation (~4 s/ledger × 2)
         await asyncio.sleep(10)
@@ -17462,11 +17680,9 @@ async def testnet_try_start(request: Request):
         worker_addr = _dca(worker_pub)
 
         # Fund both wallets — escrow destination must exist on ledger (tecNO_DST otherwise)
-        buyer_funded, worker_funded = await asyncio.gather(
-            _faucet_fund(buyer_addr), _faucet_fund(worker_addr)
-        )
-        if not buyer_funded or not worker_funded:
-            raise HTTPException(status_code=502, detail={"error": "faucet_failed"})
+        _fr = await _fund_testnet_pair(buyer_addr, worker_addr)
+        if not _fr["buyer"] or not _fr["worker"]:
+            raise _funding_failed_http(_fr["retry_after"])
 
         sid = secrets.token_urlsafe(16)
         now_ts = datetime.now(timezone.utc).timestamp()
