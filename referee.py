@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.26"
+APP_VERSION = "7.0.27"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -252,10 +252,8 @@ _OPENAPI_GUIDANCE = (
     "then submit the work to POST /evaluate. Live fees: GET /fees. Guide: https://agenttrustxrpl.com/llms.txt"
 )
 _OPENAPI_CONTACT_EMAIL = "hello@cryptovault.co.uk"
-_OPENAPI_PAID_OPS = {
-    ("/audit", "post"): "Standard audit $0.10 (premium consensus option $0.25). Unpaid requests receive an x402 402 response.",
-    ("/escrow/generate", "post"): "Escrow creation fee $0.10 on mainnet (free on the Testnet and for the first free escrows). Unpaid requests receive an x402 402 response.",
-}
+# The paid routes (OpenAPI x-payment-info, the 402 payload and /.well-known/x402) all come from _X402_RESOURCES
+# (defined further down), so they cannot drift apart.
 _OPENAPI_HTTP_METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
 _OPENAPI_LOGIN_PREFIXES = ("/enterprise", "/admin")   # these need the signed-in session cookie (or an API key)
 
@@ -265,8 +263,9 @@ def _apply_discovery_metadata(schema: dict) -> None:
     info = schema.setdefault("info", {})
     info["x-guidance"] = _OPENAPI_GUIDANCE
     info.setdefault("contact", {"name": "AgentTrust", "email": _OPENAPI_CONTACT_EMAIL})
-    for (path, method), note in _OPENAPI_PAID_OPS.items():
-        op = schema.get("paths", {}).get(path, {}).get(method)
+    for path, _info in _X402_RESOURCES.items():
+        note = _info["description"]
+        op = schema.get("paths", {}).get(path, {}).get("post")
         if not op:
             continue
         op["description"] = (op.get("description") or "").rstrip() + ("\n\n" if op.get("description") else "") + note
@@ -1414,6 +1413,8 @@ def robots_txt():
         "User-agent: *",
         "Allow: /",
         "Allow: /.well-known/",
+        "Allow: /.well-known/x402",
+        "Allow: /.well-known/trustline-merchant.txt",
         "Allow: /openapi.json",
         "Allow: /docs",
         "Allow: /playground",
@@ -2068,6 +2069,38 @@ async def get_fees(wallet_address: Optional[str] = None):  # noqa: E501
         "docs": "https://mcp.cryptovault.co.uk/docs",
         "changelog": "https://github.com/eamwhite1/xrpl-referee/blob/main/CHANGELOG.md",
     }
+
+
+_PROCESS_STARTED_ISO = datetime.now(timezone.utc).isoformat()
+_X402_WELLKNOWN_DESCRIPTION = "XRPL escrow and verification for AI agent jobs: lock payment, check the work, release on PASS."
+
+
+@app.get("/.well-known/x402")
+async def serve_wellknown_x402():
+    """x402 resource-server descriptor (read by the XRPL AI Hub). Built from the same config as the 402 responses."""
+    body = {
+        "x402Version": 2,
+        "kind": "resource-server",
+        "name": "AgentTrust",
+        "description": _X402_WELLKNOWN_DESCRIPTION,
+        "resources": [
+            {"url": f"https://mcp.cryptovault.co.uk{path}", "method": "POST",
+             "name": info["name"], "description": info["description"]}
+            for path, info in _X402_RESOURCES.items()
+        ],
+        "docs": "https://agenttrustxrpl.com/llms.txt",
+        "contact": "hello@cryptovault.co.uk",
+        "updated": _PROCESS_STARTED_ISO,
+    }
+    return JSONResponse(body, headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=3600"})
+
+
+@app.get("/.well-known/trustline-merchant.txt", response_class=PlainTextResponse)
+async def serve_trustline_merchant():
+    """Public XRPL address(es) we are paid at for x402, one 'xrpl:r...' line each. Addresses only."""
+    lines = [f"xrpl:{PROTOCOL_WALLET}"] if PROTOCOL_WALLET else []
+    return PlainTextResponse("\n".join(lines) + ("\n" if lines else ""),
+                             headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=3600"})
 
 
 @app.get("/.well-known/payment-required")
@@ -4588,6 +4621,7 @@ def _x402_v2_envelope(resource: str, required_xrp: float) -> tuple[dict, str]:
 
 _X402_RESOURCES = {
     "/audit": {
+        "name": "AgentTrust audit",
         "description": "AgentTrust standard audit: an AI referee checks a deliverable against a task specification and returns PASS or FAIL. $0.10 (premium consensus $0.25).",
         "model": "StandaloneAuditRequest",
         "input_example": {"task": "Write one sentence that explains what XRPL escrow is.",
@@ -4604,6 +4638,7 @@ _X402_RESOURCES = {
             "required": ["status", "verdict"]},
     },
     "/escrow/generate": {
+        "name": "AgentTrust escrow",
         "description": "AgentTrust escrow vault: registers an XRPL crypto-condition escrow and returns the condition and evaluate token. $0.10 on mainnet; free on the Testnet and for the first free escrows.",
         "model": "EscrowSetupRequest",
         "input_example": {"escrow_id": "AT-EXAMPLE-001", "buyer_name": "Example Buyer", "buyer_address": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",

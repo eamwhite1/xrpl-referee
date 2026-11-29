@@ -6,6 +6,12 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.27] - 2026-11-29
+### Added
+- `GET /.well-known/x402`: public x402 resource-server descriptor (x402Version 2, name, description, one resource per paid route, docs, contact, updated) for the XRPL AI Hub. The resource list, the OpenAPI `x-payment-info` and the 402 `resource` object are all generated from one config (`_X402_RESOURCES`), so they cannot drift apart (T83, T84)
+- `GET /.well-known/trustline-merchant.txt`: the public x402 payTo address on xrpl:0 as `xrpl:r...`, one line, addresses only (T85)
+- Both routes are in the OpenAPI as `security: []` and allowed in `robots.txt` (T86)
+
 ## [7.0.26] - 2026-11-29
 ### Fixed
 - The 402 for `POST /audit` and `POST /escrow/generate` is now a complete x402 v2 payload: a top-level `resource` object (url, description, mimeType) and `extensions.bazaar` with input and output JSON Schemas (request fields from the Pydantic models, a response schema and examples). The JSON body is v2 and matches the `PAYMENT-REQUIRED` header; `X-PAYMENT-REQUIRED` stays v1 for the tx-hash-after-payment flow (T79)
