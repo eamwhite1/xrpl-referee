@@ -40,16 +40,16 @@ def test_t23_domain_normalisation():
 # ---------------------------------------------------------------------------
 
 def test_t24_version():
-    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.24."""
+    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.25."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     from referee import APP_VERSION
-    assert APP_VERSION == "7.0.24", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.24"
+    assert APP_VERSION == "7.0.25", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.25"
     server_json_path = os.path.join(repo_root, "server.json")
     if os.path.exists(server_json_path):
         with open(server_json_path) as f:
             sj = json.load(f)
-        assert sj["version"] == "7.0.24", f"server.json version={sj['version']!r}, expected 7.0.24"
+        assert sj["version"] == "7.0.25", f"server.json version={sj['version']!r}, expected 7.0.25"
 
 
 # ---------------------------------------------------------------------------
@@ -1981,3 +1981,91 @@ def test_t74_unpaid_probe_gets_402_before_body_validation(env, monkeypatch):
     assert r.status_code == 422
     r = env.client.post("/escrow/generate", json={"unknown_field": 1})
     assert r.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# v7.0.25 — minimal A2A JSON-RPC endpoint and agent card (T75-T78)
+# ---------------------------------------------------------------------------
+def _a2a(env, body, **kw):
+    return env.client.post("/a2a", **({"json": body} if not kw else kw))
+
+
+def _send(method, text="hello", rpc_id=1):
+    return {"jsonrpc": "2.0", "id": rpc_id, "method": method,
+            "params": {"message": {"role": "user", "parts": [{"kind": "text", "text": text}], "messageId": "m1"}}}
+
+
+def test_t75_plain_text_message_send_gets_a_message_in_both_protocol_versions(env, monkeypatch):
+    async def boom(*a, **k):
+        raise AssertionError("A2A must not fund wallets or touch the ledger")
+    monkeypatch.setattr(R, "_fund_testnet_wallet", boom)
+    monkeypatch.setattr(R, "_fund_testnet_pair", boom)
+
+    r = _a2a(env, _send("message/send"))                                   # protocol 0.3 names and shapes
+    assert r.status_code == 200
+    res = r.json()["result"]
+    assert r.json()["id"] == 1 and res["kind"] == "message" and res["role"] == "agent"
+    text = res["parts"][0]["text"]
+    assert "try_testnet_demo" in text and "create_testnet_wallet" in text and "llms.txt" in text
+
+    body = _send("SendMessage", "try the testnet", rpc_id="abc")             # protocol 1.0 names and shapes
+    body["params"]["message"] = {"role": "ROLE_USER", "parts": [{"text": "try the testnet"}], "messageId": "m2"}
+    r = _a2a(env, body)
+    res = r.json()["result"]["message"]
+    assert r.json()["id"] == "abc" and res["role"] == "ROLE_AGENT" and "try_testnet_demo" in res["parts"][0]["text"]
+
+
+def test_t76_malformed_requests_get_json_rpc_errors_never_a_500(env):
+    cases = [
+        (b"{not json", -32700),
+        (b"[1,2]", -32600),
+        (b'"x"', -32600),
+        (json.dumps({"jsonrpc": "1.0", "id": 1, "method": "message/send"}).encode(), -32600),
+        (json.dumps({"jsonrpc": "2.0", "id": 1}).encode(), -32600),
+        (json.dumps({"jsonrpc": "2.0", "id": {"a": 1}, "method": "message/send"}).encode(), -32600),
+        (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "message/send"}).encode(), -32602),
+        (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": []}).encode(), -32602),
+        (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": {"message": {"parts": []}}}).encode(), -32602),
+        (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": {"message": {"parts": [{"kind": "file"}]}}}).encode(), -32602),
+        (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": {"message": {"parts": "hello"}}}).encode(), -32602),
+        (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "server/discover"}).encode(), -32601),
+        (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tasks/get", "params": {"id": "x"}}).encode(), -32001),
+        (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "GetTask"}).encode(), -32001),
+        (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "message/stream"}).encode(), -32004),
+        (b"", -32700),
+    ]
+    for raw, code in cases:
+        r = env.client.post("/a2a", content=raw, headers={"Content-Type": "application/json"})
+        assert r.status_code < 500, (raw, r.status_code)
+        assert r.json()["error"]["code"] == code, (raw, r.json())
+        assert r.json()["error"]["message"]
+    # a notification (no id) is answered with 204 and no body
+    note = _send("message/send")
+    del note["id"]
+    assert _a2a(env, note).status_code == 204
+    # an oversized body is refused cleanly
+    r = env.client.post("/a2a", content=b"x" * 70000, headers={"Content-Type": "application/json"})
+    assert r.status_code == 413 and r.json()["error"]["code"] == -32600
+
+
+def test_t77_agent_card_points_a2a_clients_at_the_a2a_endpoint():
+    import asyncio as _aio
+    R._server_card_tools_cache[:] = [] if isinstance(R._server_card_tools_cache, list) else []
+    _aio.run(R._prime_server_card_cache())
+    card = R._build_agent_card()
+    assert card["url"] == "https://mcp.cryptovault.co.uk/a2a" and card["preferredTransport"] == "JSONRPC"
+    assert card["protocolVersion"] and card["supportedInterfaces"][0]["protocolBinding"] == "JSONRPC"
+    assert card["mcpEndpoint"] == "https://mcp.cryptovault.co.uk/mcp/"
+    assert card["skills"], "skills come from the live MCP tool registry"
+    for sk in card["skills"]:
+        assert sk["id"] and sk["tags"] and len(sk["examples"]) == 1, sk["id"]
+    ids = {sk["id"] for sk in card["skills"]}
+    assert {"try_testnet_demo", "create_testnet_wallet", "hire_and_pay", "audit_task"} <= ids   # ids unchanged
+    assert "text/plain" in card["defaultInputModes"] and "application/json" in card["defaultInputModes"]
+
+
+def test_t78_a2a_route_is_in_openapi_and_counts_stats(env):
+    assert "/a2a" in _fresh_openapi()["paths"]
+    before = dict(R._tool_stat_buffer)
+    _a2a(env, _send("message/send"))
+    assert R._tool_stat_buffer.get(("a2a:message/send", True), 0) == before.get(("a2a:message/send", True), 0) + 1
