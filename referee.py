@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.24"
+APP_VERSION = "7.0.25"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -1422,23 +1422,166 @@ def robots_txt():
 def _build_agent_card():
     """Build A2A agent card from cached FastMCP tool registry."""
     skills = [
-        {"id": t["name"], "name": t["name"].replace("_", " ").title(), "description": t["description"]}
+        {"id": t["name"], "name": t["name"].replace("_", " ").title(), "description": t["description"],
+         "tags": _a2a_skill_tags(t["name"]), "examples": [_a2a_skill_example(t["name"])]}
         for t in _server_card_tools_cache
     ]
     return {
         "schemaVersion": "1.0",
         "name": "AgentTrust",
         "description": "Trust-minimized payment and verification rail for agent-to-agent work. Lock XRP in XRPL crypto-condition escrow, submit proof of work, and receive automatic payment on AI-verified PASS. Free testnet sandbox (no real XRP).",
-        "url": "https://mcp.cryptovault.co.uk/mcp/",
+        "protocolVersion": "0.3.0",
+        "url": A2A_ENDPOINT_URL,
+        "preferredTransport": "JSONRPC",
+        "supportedInterfaces": [{"url": A2A_ENDPOINT_URL, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}],
+        "mcpEndpoint": "https://mcp.cryptovault.co.uk/mcp/",
         "version": APP_VERSION,
         "provider": {"organization": "Boxclever Media Ltd", "url": "https://agenttrustxrpl.com"},
         "capabilities": {"streaming": False, "pushNotifications": False, "stateTransitionHistory": False},
-        "defaultInputModes": ["application/json"],
-        "defaultOutputModes": ["application/json"],
+        "defaultInputModes": ["text/plain", "application/json"],
+        "defaultOutputModes": ["text/plain", "application/json"],
         "authentication": {"schemes": ["none"]},
         "skills": skills,
         "testnet": {"supported": True, "note": "Pass network='testnet' to hire_and_pay or create_escrow_vault for free testing. No fees. Explorer: testnet.xrpl.org. Test XRP has no monetary value. AI audits capped at 5 per buyer per day on testnet."},
     }
+
+# ---------------------------------------------------------------------------
+# A2A (agent-to-agent) JSON-RPC endpoint: minimal and stateless.
+# message/send (0.3) and SendMessage (1.0) answer with a short Message; tasks are not kept, so
+# tasks/get (GetTask) says so. Nothing here spends money or calls the ledger.
+# ---------------------------------------------------------------------------
+A2A_ENDPOINT_URL = "https://mcp.cryptovault.co.uk/a2a"
+_A2A_SEND_V03, _A2A_SEND_V10 = "message/send", "SendMessage"
+_A2A_GET_METHODS = {"tasks/get", "GetTask", "tasks/cancel", "CancelTask"}
+_A2A_STREAM_METHODS = {"message/stream", "SendStreamingMessage", "tasks/resubscribe", "SubscribeToTask"}
+_A2A_PUSH_METHODS = {"tasks/pushNotificationConfig/set", "tasks/pushNotificationConfig/get",
+                     "tasks/pushNotificationConfig/list", "tasks/pushNotificationConfig/delete",
+                     "CreateTaskPushNotificationConfig", "GetTaskPushNotificationConfig",
+                     "ListTaskPushNotificationConfig", "DeleteTaskPushNotificationConfig"}
+_A2A_CARD_METHODS = {"agent/getAuthenticatedExtendedCard", "GetExtendedAgentCard"}
+_A2A_KNOWN_METHODS = ({_A2A_SEND_V03, _A2A_SEND_V10} | _A2A_GET_METHODS | _A2A_STREAM_METHODS
+                      | _A2A_PUSH_METHODS | _A2A_CARD_METHODS)
+_A2A_MAX_BODY = 65536
+
+_A2A_SKILL_TAG_RULES = (
+    ("testnet", ("testnet", "free", "sandbox")), ("demo", ("testnet", "demo", "sandbox")),
+    ("audit", ("verification", "audit", "ai")), ("evaluate", ("verification", "escrow")),
+    ("escrow", ("escrow", "xrpl", "payments")), ("hire", ("escrow", "payments")),
+    ("wallet", ("wallet", "xrpl")), ("job", ("marketplace", "jobs")), ("bid", ("marketplace", "jobs")),
+    ("skill", ("marketplace",)), ("marketplace", ("marketplace",)), ("nft", ("nft", "xrpl")),
+    ("trust", ("trust", "reputation")), ("kyc", ("compliance", "kyc")), ("sanction", ("compliance",)),
+    ("fee", ("fees",)), ("price", ("prices",)), ("challenge", ("escrow", "disputes")),
+    ("domain", ("verification", "xrpl")), ("rate", ("reputation",)),
+)
+_A2A_SKILL_EXAMPLES = {
+    "try_testnet_demo": "Run the free testnet demo: two wallets, lock, submit work, PASS, release.",
+    "create_testnet_wallet": "Create a funded XRPL testnet wallet for the buyer.",
+    "audit_task": "Check whether this work meets the task specification and return PASS or FAIL.",
+    "hire_and_pay": "Lock 5 XRP in escrow for a worker to write a one-sentence summary.",
+    "evaluate_escrow_work": "Submit my completed work to escrow TN-XXXX-TRY for verification.",
+    "get_fees": "What does an audit or escrow cost right now?",
+}
+
+
+def _a2a_skill_tags(skill_id: str) -> list:
+    tags = []
+    for needle, add in _A2A_SKILL_TAG_RULES:
+        if needle in skill_id:
+            for t in add:
+                if t not in tags:
+                    tags.append(t)
+    return tags or ["agenttrust", "xrpl"]
+
+
+def _a2a_skill_example(skill_id: str) -> str:
+    return _A2A_SKILL_EXAMPLES.get(skill_id) or f"Use {skill_id.replace('_', ' ')}."
+
+
+def _a2a_error(rpc_id, code: int, message: str, status: int = 200) -> JSONResponse:
+    return JSONResponse({"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}, status_code=status)
+
+
+def _a2a_reply_text(text: str) -> str:
+    t = (text or "").lower()
+    if any(w in t for w in ("audit", "verify", "check my work", "review")):
+        lead = "To verify a deliverable, POST it to https://mcp.cryptovault.co.uk/audit ($0.10, x402 on the XRPL or USDC on Base; the 402 response tells you how to pay)."
+    elif any(w in t for w in ("testnet", "demo", "try", "free")):
+        lead = "The free XRPL Testnet sandbox needs no real XRP."
+    else:
+        lead = "AgentTrust is escrow plus verification for agent work on the XRP Ledger."
+    return (
+        f"{lead} Next steps: (1) call the try_testnet_demo tool on the MCP server at https://mcp.cryptovault.co.uk/mcp/ "
+        "to run a full escrow in about 30 seconds; (2) call create_testnet_wallet twice, then hire_and_pay with network='testnet' "
+        "and sign the EscrowCreate; (3) read https://agenttrustxrpl.com/llms.txt for the full API and tool list."
+    )
+
+
+@app.post("/a2a")
+@app.post("/a2a/", include_in_schema=False)
+async def a2a_jsonrpc(request: Request):
+    """Minimal A2A JSON-RPC endpoint (protocol 0.3 and 1.0 method names). Stateless; free; no ledger calls."""
+    try:
+        if int(request.headers.get("content-length") or 0) > _A2A_MAX_BODY:
+            return _a2a_error(None, -32600, "Invalid Request: body is larger than 64 KB. Send a short text message.", 413)
+    except ValueError:
+        pass
+    raw = await request.body()
+    if len(raw) > _A2A_MAX_BODY:
+        return _a2a_error(None, -32600, "Invalid Request: body is larger than 64 KB. Send a short text message.", 413)
+    try:
+        req = json.loads(raw)
+    except Exception:
+        return _a2a_error(None, -32700, "Parse error: the body must be one JSON object, for example "
+                          '{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"text","text":"hello"}],"messageId":"1"}}}', 400)
+    if not isinstance(req, dict):
+        return _a2a_error(None, -32600, "Invalid Request: send a single JSON-RPC object (batches are not supported).", 400)
+    rpc_id = req.get("id")
+    id_ok = rpc_id is None or (isinstance(rpc_id, (str, int)) and not isinstance(rpc_id, bool))
+    method = req.get("method")
+    if req.get("jsonrpc") != "2.0" or not isinstance(method, str) or not method or not id_ok:
+        return _a2a_error(rpc_id if id_ok else None, -32600,
+                          'Invalid Request: include "jsonrpc":"2.0", a string "method" and a string or number "id".', 400)
+
+    _log_tool_stat(f"a2a:{method if method in _A2A_KNOWN_METHODS else 'unknown'}", method in _A2A_KNOWN_METHODS)
+    is_notification = "id" not in req
+
+    if method in (_A2A_SEND_V03, _A2A_SEND_V10):
+        params = req.get("params")
+        message = params.get("message") if isinstance(params, dict) else None
+        parts = message.get("parts") if isinstance(message, dict) else None
+        texts = []
+        if isinstance(parts, list):
+            for part in parts:
+                if isinstance(part, dict) and isinstance(part.get("text"), str) and part.get("text").strip():
+                    texts.append(part["text"].strip())
+        if not texts:
+            return _a2a_error(rpc_id, -32602,
+                              'Invalid params: params.message.parts must include a text part, for example '
+                              '{"message":{"role":"user","parts":[{"kind":"text","text":"hello"}],"messageId":"1"}}.')
+        reply = _a2a_reply_text(" ".join(texts)[:2000])
+        msg_id = str(uuid.uuid4())
+        if method == _A2A_SEND_V10:
+            result = {"message": {"messageId": msg_id, "role": "ROLE_AGENT", "parts": [{"text": reply}]}}
+        else:
+            result = {"kind": "message", "messageId": msg_id, "role": "agent", "parts": [{"kind": "text", "text": reply}]}
+        if is_notification:
+            return Response(status_code=204)
+        return JSONResponse({"jsonrpc": "2.0", "id": rpc_id, "result": result})
+
+    if is_notification:
+        return Response(status_code=204)
+    if method in _A2A_GET_METHODS:
+        return _a2a_error(rpc_id, -32001, "Task not found: AgentTrust does not keep A2A tasks. message/send answers directly "
+                          "with a Message, so there is nothing to fetch.")
+    if method in _A2A_STREAM_METHODS:
+        return _a2a_error(rpc_id, -32004, "Unsupported operation: streaming is not supported. Use message/send (or SendMessage).")
+    if method in _A2A_PUSH_METHODS:
+        return _a2a_error(rpc_id, -32003, "Push notifications are not supported. Use message/send (or SendMessage).")
+    if method in _A2A_CARD_METHODS:
+        return _a2a_error(rpc_id, -32007, "No extended agent card is configured. Read /.well-known/agent-card.json.")
+    return _a2a_error(rpc_id, -32601, f"Method not found: {method[:80]}. Supported: message/send (SendMessage) and tasks/get (GetTask). "
+                      "For MCP tools use https://mcp.cryptovault.co.uk/mcp/.")
+
 
 @app.get("/.well-known/agent-card.json")
 async def serve_agent_card():

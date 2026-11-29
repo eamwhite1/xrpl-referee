@@ -6,6 +6,14 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.25] - 2026-11-29
+### Added
+- `POST /a2a`: a minimal, stateless A2A JSON-RPC endpoint. `message/send` (protocol 0.3) and `SendMessage` (1.0) answer a text message with a short Message listing the next steps (the `try_testnet_demo` tool, `create_testnet_wallet` then `hire_and_pay`, `llms.txt`); it never funds wallets or touches the ledger. `tasks/get` / `GetTask` return A2A error -32001 (tasks are not kept); streaming, push-notification and extended-card methods return their A2A errors (T75)
+- Malformed requests return JSON-RPC errors that name the fix: -32700 (invalid JSON), -32600 (invalid request, batches, oversized body), -32601 (unknown method), -32602 (bad params); no request path returns a 500 (T76)
+- The A2A calls appear in `/stats/tools` as `a2a:<method>` (T78)
+### Changed
+- The agent card (`/.well-known/agent-card.json`, `/.well-known/agent.json`) now sends A2A clients to `/a2a`: `url`, `preferredTransport`, `supportedInterfaces` and `protocolVersion` are set, each skill has tags and an example, and `text/plain` is added to the input and output modes. Skill ids are unchanged and the MCP endpoint is kept as `mcpEndpoint` (T77)
+
 ## [7.0.24] - 2026-11-29
 ### Added
 - `GET /openapi.json` now carries x402 discovery metadata: `info.x-guidance` (under 600 characters), `info.contact.email`, a `402` response and `x-payment-info` (fixed, USD 0.10, x402) on `POST /audit` and `POST /escrow/generate`, and `security: []` on 30+ free read operations (T73)
