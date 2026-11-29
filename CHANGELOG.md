@@ -6,6 +6,13 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.26] - 2026-11-29
+### Fixed
+- The 402 for `POST /audit` and `POST /escrow/generate` is now a complete x402 v2 payload: a top-level `resource` object (url, description, mimeType) and `extensions.bazaar` with input and output JSON Schemas (request fields from the Pydantic models, a response schema and examples). The JSON body is v2 and matches the `PAYMENT-REQUIRED` header; `X-PAYMENT-REQUIRED` stays v1 for the tx-hash-after-payment flow (T79)
+- Every OpenAPI operation, including HEAD and POST, declares an auth mode: paid operations keep `x-payment-info`, `/enterprise` and `/admin` operations declare the session cookie or bearer key, and all other operations are `security: []` (T80)
+- `GET /favicon.ico` serves the AgentTrust favicon at the API origin (T81)
+- Agent card: every skill has a realistic one-line example, `mcpEndpoint` has no trailing slash, and `get_batch_dvp_payload` is no longer listed (T82, T77)
+
 ## [7.0.25] - 2026-11-29
 ### Added
 - `POST /a2a`: a minimal, stateless A2A JSON-RPC endpoint. `message/send` (protocol 0.3) and `SendMessage` (1.0) answer a text message with a short Message listing the next steps (the `try_testnet_demo` tool, `create_testnet_wallet` then `hire_and_pay`, `llms.txt`); it never funds wallets or touches the ledger. `tasks/get` / `GetTask` return A2A error -32001 (tasks are not kept); streaming, push-notification and extended-card methods return their A2A errors (T75)

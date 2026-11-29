@@ -40,16 +40,16 @@ def test_t23_domain_normalisation():
 # ---------------------------------------------------------------------------
 
 def test_t24_version():
-    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.25."""
+    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.26."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     from referee import APP_VERSION
-    assert APP_VERSION == "7.0.25", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.25"
+    assert APP_VERSION == "7.0.26", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.26"
     server_json_path = os.path.join(repo_root, "server.json")
     if os.path.exists(server_json_path):
         with open(server_json_path) as f:
             sj = json.load(f)
-        assert sj["version"] == "7.0.25", f"server.json version={sj['version']!r}, expected 7.0.25"
+        assert sj["version"] == "7.0.26", f"server.json version={sj['version']!r}, expected 7.0.26"
 
 
 # ---------------------------------------------------------------------------
@@ -1961,7 +1961,7 @@ def test_t73_openapi_carries_x402_discovery_metadata():
     free = [(p, m) for p, v in s["paths"].items() for m, op in v.items() if isinstance(op, dict) and op.get("security") == []]
     assert len(free) >= 30, len(free)
     # nothing that needs a login or takes payment is marked free
-    assert not [p for p, m in free if p.startswith("/enterprise") or p.startswith("/admin") or m != "get"]
+    assert not [p for p, m in free if p.startswith("/enterprise") or p.startswith("/admin")]
     assert not any(p in ("/audit", "/escrow/generate") for p, m in free)
 
 
@@ -2055,7 +2055,7 @@ def test_t77_agent_card_points_a2a_clients_at_the_a2a_endpoint():
     card = R._build_agent_card()
     assert card["url"] == "https://mcp.cryptovault.co.uk/a2a" and card["preferredTransport"] == "JSONRPC"
     assert card["protocolVersion"] and card["supportedInterfaces"][0]["protocolBinding"] == "JSONRPC"
-    assert card["mcpEndpoint"] == "https://mcp.cryptovault.co.uk/mcp/"
+    assert card["mcpEndpoint"] == "https://mcp.cryptovault.co.uk/mcp"
     assert card["skills"], "skills come from the live MCP tool registry"
     for sk in card["skills"]:
         assert sk["id"] and sk["tags"] and len(sk["examples"]) == 1, sk["id"]
@@ -2069,3 +2069,75 @@ def test_t78_a2a_route_is_in_openapi_and_counts_stats(env):
     before = dict(R._tool_stat_buffer)
     _a2a(env, _send("message/send"))
     assert R._tool_stat_buffer.get(("a2a:message/send", True), 0) == before.get(("a2a:message/send", True), 0) + 1
+
+
+# ---------------------------------------------------------------------------
+# v7.0.26 — discovery validator fixes (T79-T82)
+# ---------------------------------------------------------------------------
+def _decode_402(r):
+    import base64
+    return json.loads(base64.b64decode(r.headers["payment-required"]))
+
+
+def test_t79_paid_402_is_x402_v2_with_resource_and_bazaar_schemas(env, monkeypatch):
+    async def fee(premium=False):
+        return 0.25
+    monkeypatch.setattr(R, "get_required_fee_xrp", fee)
+    for path in ("/audit", "/escrow/generate"):
+        r = env.client.post(path, json={})
+        assert r.status_code == 402, path
+        body = r.json()
+        assert body["x402Version"] == 2 and body["accepts"], path
+        assert all("resource" not in a for a in body["accepts"]), path          # v2: resource is top level
+        res = body["resource"]
+        assert res["url"] == "https://mcp.cryptovault.co.uk" + path and res["description"] and res["mimeType"] == "application/json"
+        bz = body["extensions"]["bazaar"]
+        props = bz["schema"]["properties"]
+        assert props["input"]["properties"]["body"]["properties"], path
+        assert props["output"]["properties"]["example"]["properties"], path
+        assert bz["info"]["input"]["method"] == "POST" and bz["info"]["output"]["example"], path
+        # the PAYMENT-REQUIRED header carries the same v2 payload; X-PAYMENT-REQUIRED stays v1 for the tx-hash flow
+        assert _decode_402(r) == body, path
+        assert len(r.headers["payment-required"]) < 8000, len(r.headers["payment-required"])
+        import base64
+        v1 = json.loads(base64.b64decode(r.headers["x-payment-required"]))
+        assert v1["x402Version"] == 1 and v1["accepts"][0]["maxAmountRequired"]
+    props = _decode_402(env.client.post("/audit", json={}))["extensions"]["bazaar"]["schema"]["properties"]
+    assert {"task", "work"} <= set(props["input"]["properties"]["body"]["required"])
+    gen = _decode_402(env.client.post("/escrow/generate", json={}))["extensions"]["bazaar"]["schema"]["properties"]
+    assert {"buyer_address", "worker_address"} <= set(gen["input"]["properties"]["body"]["properties"])
+
+
+def test_t80_every_operation_declares_an_auth_mode():
+    s = _fresh_openapi()
+    missing = [(p, m) for p, v in s["paths"].items() for m, op in v.items()
+               if isinstance(op, dict) and "security" not in op and "x-payment-info" not in op]
+    assert missing == [], missing[:5]
+    free = [(p, m) for p, v in s["paths"].items() for m, op in v.items() if isinstance(op, dict) and op.get("security") == []]
+    assert len(free) >= 90, len(free)
+    for p, v in s["paths"].items():
+        for m, op in v.items():
+            if not isinstance(op, dict):
+                continue
+            if p.startswith("/enterprise") or p.startswith("/admin"):
+                assert op["security"] and op["security"] != [], (p, m)
+    assert {"/audit", "/escrow/generate"} == {p for p, v in s["paths"].items() if "x-payment-info" in v.get("post", {})}
+    assert "SessionCookie" in s["components"]["securitySchemes"]
+
+
+def test_t81_favicon_is_served_at_the_api_origin(env):
+    r = env.client.get("/favicon.ico")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("image/") and len(r.content) > 1000
+    assert env.client.head("/favicon.ico").status_code == 200
+
+
+def test_t82_agent_card_examples_are_real_and_batch_dvp_is_not_listed():
+    import asyncio as _aio
+    _aio.run(R._prime_server_card_cache())
+    card = R._build_agent_card()
+    ids = [sk["id"] for sk in card["skills"]]
+    assert "get_batch_dvp_payload" not in ids and len(ids) >= 45
+    for sk in card["skills"]:
+        ex = sk["examples"][0]
+        assert len(ex) > 20 and not ex.startswith("Use ") and ex.endswith((".", "?")), (sk["id"], ex)
+    assert not card["mcpEndpoint"].endswith("/")
