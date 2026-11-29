@@ -6,6 +6,14 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.23] - 2026-11-29
+### Fixed (testnet only; mainnet behaviour is unchanged)
+- A failed testnet EscrowFinish (for example `actNotFound` after a testnet reset) now leaves the vault `RELEASING` with `auto_finish_error`, instead of `LOCKED`/`RELEASED` with no release hash. A new sweep retries testnet vaults that passed and have no release transaction, every few minutes with no attempt cap, until CancelAfter. The retry only calls the release, so it never consumes a worker attempt (T68)
+- The testnet release signer is checked at startup and every 30 minutes. If it is missing or under 20 XRP it is funded again, and `/health` reports `testnet_signer` (`ok`, `unfunded`, `unconfigured` or `unknown`) (T72, T71)
+- `/testnet/try/start`, `/testnet/demo`, `/testnet/wallet` and `/enterprise/testnet/fund` fund wallets from a sponsor wallet (`TESTNET_SPONSOR_SEED`: 50 XRP buyer, 15 XRP worker) and use the public faucet only when the sponsor cannot, one request at a time with a back-off on HTTP 429 (T69)
+- The sponsor is topped up from the faucet by the same scheduled job; `/health` shows `testnet_sponsor` (address, balance, status)
+- When funding still fails these endpoints return HTTP 503 `{error: "funding_failed", retryable: true, retry_after_seconds}` with a `Retry-After` header instead of a bare 502, and the `create_testnet_wallet` MCP tool raises an error instead of returning an unfunded wallet (T69, T70)
+
 ## [7.0.22] - 2026-11-28
 ### Fixed
 - `LSF_ALLOW_TRUSTLINE_LOCKING` was 0x20000000, which is `lsfDisallowIncomingTrustline`. The XLS-85 flag `lsfAllowTrustLineLocking` is 0x40000000. The RLUSD escrow availability check now tests the right flag. No visible change today: `/fees` still reports `rlusd_escrow_available: false` (T67)

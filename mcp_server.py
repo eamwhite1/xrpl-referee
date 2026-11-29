@@ -110,7 +110,7 @@ REFEREE_BASE = "https://mcp.cryptovault.co.uk"
 async def create_testnet_wallet() -> dict:
     """Call twice — one wallet for the buyer, one for the worker — then hire_and_pay(network='testnet'), sign, submit_escrow_transaction.
 
-    Creates a fresh XRPL testnet wallet funded via the public faucet.
+    Creates a fresh XRPL testnet wallet funded with test XRP. If funding fails the tool returns an error (funding_failed, retryable) instead of an unfunded wallet.
     Returns address and secret — save the secret immediately, it is never
     stored or logged by AgentTrust.
 
@@ -119,49 +119,41 @@ async def create_testnet_wallet() -> dict:
 
     No real XRP is used, no fees are charged, and vault IDs start with TN-.
     """
-    import xrpl.core.keypairs as kp
-    seed = kp.generate_seed()
-    pub, _ = kp.derive_keypair(seed)
-    address = kp.derive_classic_address(pub)
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            res = await client.post(
-                "https://faucet.altnet.rippletest.net/accounts",
-                json={"destination": address},
-                headers={"Content-Type": "application/json"},
-            )
-        data = res.json()
-        funded_address = (
-            data.get("account", {}).get("classicAddress")
-            or data.get("account", {}).get("address")
-            or address
-        )
-        balance = data.get("amount", data.get("balance", "unknown"))
-    except Exception as _faucet_err:
-        funded_address = address
-        balance = "faucet_unavailable"
-        _faucet_error = str(_faucet_err)
-    else:
-        _faucet_error = None
-    result = {
-        "address": funded_address,
+        import referee as _ref
+        w = await _ref._create_funded_testnet_wallet()
+    except ImportError:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            res = await client.post(f"{REFEREE_BASE}/testnet/wallet")
+        if not res.is_success:
+            try:
+                d = res.json().get("detail")
+            except Exception:
+                d = None
+            raise RuntimeError(json.dumps(d if isinstance(d, dict) else
+                {"error": "funding_failed", "retryable": True, "retry_after_seconds": 60}))
+        w = res.json()
+    except Exception as _e:
+        # The wallet was not funded: raise, so the tool result is an error and agents stop before a failing EscrowCreate.
+        d = getattr(_e, "detail", None)
+        raise RuntimeError(json.dumps(d if isinstance(d, dict) else
+            {"error": "funding_failed", "retryable": True, "retry_after_seconds": 60,
+             "message": "The testnet could not fund the wallet. Try again shortly."}))
+    address = w["address"]
+    seed = w["seed"]
+    return {
+        "address": address,
         "secret": seed,
         "seed": seed,  # alias for xrpl-py Wallet.from_seed()
-        "balance_xrp": balance,
+        "balance_xrp": w["balance_xrp"],
         "network": "testnet",
         "warning": "Save this secret immediately. AgentTrust never stores testnet secrets.",
         "next_step": (
-            f"Call hire_and_pay(task='describe the work', buyer_address='{funded_address}', "
+            f"Call hire_and_pay(task='describe the work', buyer_address='{address}', "
             f"amount_xrp=5.0, worker_address='rWorkerAddress...', network='testnet') "
             "to create a testnet escrow — no real XRP, no fees."
         ),
     }
-    if _faucet_error:
-        result["faucet_error"] = (
-            f"Faucet request failed ({_faucet_error}). "
-            "You can fund manually at https://faucet.altnet.rippletest.net/accounts"
-        )
-    return result
 
 
 @mcp.tool(annotations=ToolAnnotations(

@@ -40,16 +40,16 @@ def test_t23_domain_normalisation():
 # ---------------------------------------------------------------------------
 
 def test_t24_version():
-    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.22."""
+    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.23."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     from referee import APP_VERSION
-    assert APP_VERSION == "7.0.22", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.22"
+    assert APP_VERSION == "7.0.23", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.23"
     server_json_path = os.path.join(repo_root, "server.json")
     if os.path.exists(server_json_path):
         with open(server_json_path) as f:
             sj = json.load(f)
-        assert sj["version"] == "7.0.22", f"server.json version={sj['version']!r}, expected 7.0.22"
+        assert sj["version"] == "7.0.23", f"server.json version={sj['version']!r}, expected 7.0.23"
 
 
 # ---------------------------------------------------------------------------
@@ -1722,3 +1722,218 @@ def test_t66_fund_skips_wallets_that_already_have_enough(monkeypatch):
     monkeypatch.setattr(R, "_xrpl_url_for_network", lambda n: "http://x")
     res = asyncio.run(R._testnet_fund_address("rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe"))
     assert res["funded"] is False and res["balance_xrp"] == 500
+
+
+# ---------------------------------------------------------------------------
+# v7.0.23 — testnet resilience after a ledger reset (T68-T71)
+# ---------------------------------------------------------------------------
+_REAL_AUTO_FINISH = R.auto_finish_escrow          # the env fixture swaps R.auto_finish_escrow for a fake
+_FULFILL = "A0228020" + "11" * 32
+_COND = "A0258020" + "00" * 32 + "810120"
+
+
+def _addr():
+    import xrpl.core.keypairs as kp
+    return kp.derive_classic_address(kp.derive_keypair(kp.generate_seed())[0])
+
+
+def _tn_release_setup(env, monkeypatch, *, status="RELEASED", cancel_hours=2):
+    from xrpl.wallet import Wallet
+    w = Wallet.create()
+    monkeypatch.setattr(R, "_referee_wallet_for_network", lambda n: w)
+    monkeypatch.setattr(R, "_xrpl_url_for_network", lambda n: "http://127.0.0.1:1")
+    eid, _ = seed_vault(env, status=status, submission_count=1)
+    owner = _addr()
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        v.delivery_status = "RELEASED"
+        v.escrow_owner = owner
+        v.cancel_after_ts = datetime.now(timezone.utc) + timedelta(hours=cancel_hours)
+        v.updated_at = datetime.now(timezone.utc) - timedelta(minutes=10)
+        d.commit()
+    return eid, owner
+
+
+def _run_finish(env, eid, owner):
+    asyncio.run(_REAL_AUTO_FINISH(eid, 7, owner, _FULFILL, _COND, "rWorker1", env.SL))
+
+
+def test_t68_failed_testnet_finish_becomes_retryable_and_is_retried(env, monkeypatch):
+    import types
+    eid, owner = _tn_release_setup(env, monkeypatch)
+
+    async def boom(*a, **k):
+        raise Exception("actNotFound: the testnet signer account was wiped by a reset")
+    monkeypatch.setattr(R, "async_submit_and_wait", boom)
+    _run_finish(env, eid, owner)
+    v = vault(env, eid)
+    assert v.status == "RELEASING" and not v.release_tx_hash
+    assert "actNotFound" in (v.auto_finish_error or "")
+    assert v.submission_count == 1                      # a release retry never costs the worker an attempt
+
+    # the sweeper finds it again, however old, until CancelAfter
+    with env.SL() as d:
+        v2 = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        v2.updated_at = datetime.now(timezone.utc) - timedelta(minutes=10)
+        v2.release_attempts = 50                          # no attempt cap on testnet
+        d.commit()
+    with env.SL() as d:
+        assert [x.escrow_id for x in R._testnet_release_candidates(d, datetime.now(timezone.utc))] == [eid]
+
+    async def ok(*a, **k):
+        return types.SimpleNamespace(result={"hash": "AA" * 32, "close_time_iso": "2026-11-29T10:00:00Z"})
+    monkeypatch.setattr(R, "async_submit_and_wait", ok)
+    _run_finish(env, eid, owner)
+    v = vault(env, eid)
+    assert v.release_tx_hash == "AA" * 32 and v.status == "RELEASED"
+    assert v.submission_count == 1
+    with env.SL() as d:
+        assert R._testnet_release_candidates(d, datetime.now(timezone.utc)) == []
+
+
+def test_t68_a_locked_pass_with_no_release_is_picked_up_and_stops_after_cancel_after(env, monkeypatch):
+    eid, owner = _tn_release_setup(env, monkeypatch, status="LOCKED")             # the RT722 case: PASS, still LOCKED
+    eid_late, owner_late = _tn_release_setup(env, monkeypatch, status="RELEASING", cancel_hours=-1)
+    with env.SL() as d:
+        ids = [x.escrow_id for x in R._testnet_release_candidates(d, datetime.now(timezone.utc))]
+    assert eid in ids and eid_late not in ids
+    # mainnet vaults are not touched by the testnet sweep
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        v.network = "mainnet"
+        d.commit()
+        assert R._testnet_release_candidates(d, datetime.now(timezone.utc)) == []
+
+
+class _FakeLedger:
+    """AsyncJsonRpcClient stand-in: every account has `balance` XRP."""
+    balance = 1000.0
+
+    def __init__(self, *a, **k): pass
+
+    async def request(self, req):
+        import types
+        return types.SimpleNamespace(result={"account_data": {"Balance": str(int(_FakeLedger.balance * 1_000_000))}})
+
+
+def _sponsor_setup(monkeypatch, balance=1000.0, faucet_ok=True):
+    import xrpl.core.keypairs as kp
+    monkeypatch.setattr(R, "TESTNET_SPONSOR_SEED", kp.generate_seed())
+    monkeypatch.setattr(R, "_sponsor_wallet_cache", {})
+    monkeypatch.setattr(R, "_faucet_next_ok_ts", 0.0)
+    monkeypatch.setattr(R, "_testnet_sponsor_daily", {"day": None, "count": 0})
+    _FakeLedger.balance = balance
+    monkeypatch.setattr(R, "AsyncJsonRpcClient", _FakeLedger)
+    paid, faucet = [], []
+
+    async def fake_submit(tx, client, wallet):
+        paid.append((tx.destination, int(tx.amount) // 1_000_000))
+        return None
+
+    async def fake_faucet(addr, timeout=30.0):
+        faucet.append(addr)
+        return faucet_ok
+
+    monkeypatch.setattr(R, "async_submit_and_wait", fake_submit)
+    monkeypatch.setattr(R, "_faucet_fund", fake_faucet)
+    return paid, faucet
+
+
+def test_t69_sponsor_pays_when_it_can_and_the_faucet_is_only_the_fallback(monkeypatch):
+    paid, faucet = _sponsor_setup(monkeypatch, balance=1000.0)
+    b, w = _addr(), _addr()
+    res = asyncio.run(R._fund_testnet_pair(b, w))
+    assert res["buyer"] and res["worker"]
+    assert paid == [(b, 50), (w, 15)] and faucet == []
+
+    paid2, faucet2 = _sponsor_setup(monkeypatch, balance=30.0)                     # too low to pay 50 and keep a reserve
+    res = asyncio.run(R._fund_testnet_pair(b, w))
+    assert res["buyer"] and res["worker"]
+    assert paid2 == [] and faucet2 == [b, w]                                        # one request at a time, buyer first
+
+
+def test_t69_faucet_429_backs_off_and_try_start_returns_a_retryable_503(env, monkeypatch):
+    monkeypatch.setattr(R, "TESTNET_SPONSOR_SEED", None)
+    monkeypatch.setattr(R, "_faucet_next_ok_ts", 0.0)
+    calls = []
+
+    class Resp:
+        status_code = 429
+        headers = {"Retry-After": "200"}
+
+    class FakeHttp:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def post(self, *a, **k):
+            calls.append(1)
+            return Resp()
+
+    monkeypatch.setattr(R.httpx, "AsyncClient", FakeHttp)
+    r = env.client.post("/testnet/try/start")
+    assert r.status_code == 503, r.text
+    d = r.json()["detail"]
+    assert d["error"] == "funding_failed" and d["retryable"] is True and d["retry_after_seconds"] >= 60
+    assert r.headers.get("retry-after")
+    assert len(calls) == 1                                                          # one request, then back-off: no second hit
+    r2 = env.client.post("/testnet/try/start")
+    assert r2.status_code == 503 and len(calls) == 1                                # still backing off: the faucet is not called
+
+
+def test_t70_create_testnet_wallet_errors_when_funding_fails(env, monkeypatch):
+    monkeypatch.setattr(R, "TESTNET_SPONSOR_SEED", None)
+
+    async def no_fund(addr, timeout=30.0):
+        return False
+    monkeypatch.setattr(R, "_faucet_fund", no_fund)
+    monkeypatch.setattr(R, "_faucet_next_ok_ts", 0.0)
+    r = env.client.post("/testnet/wallet")
+    assert r.status_code == 503
+    d = r.json()["detail"]
+    assert d["error"] == "funding_failed" and d["retryable"] is True and "retry_after_seconds" in d
+
+    import mcp_server
+    tool = getattr(mcp_server.create_testnet_wallet, "fn", mcp_server.create_testnet_wallet)
+    with pytest.raises(Exception) as ei:
+        asyncio.run(tool())
+    assert "funding_failed" in str(ei.value) and "retryable" in str(ei.value)
+
+
+def test_t71_health_reports_signer_and_sponsor_without_secrets(env, monkeypatch):
+    monkeypatch.setitem(R._testnet_signer_state, "status", "unfunded")
+    body = env.client.get("/health").json()
+    assert body["testnet_signer"] == "unfunded"
+    assert "address" in body["testnet_sponsor"]
+    assert "seed" not in json.dumps(body).lower() and "secret" not in json.dumps(body).lower()
+
+
+def test_t72_signer_check_refunds_a_wiped_signer_and_updates_status(monkeypatch):
+    import xrpl.core.keypairs as kp
+    monkeypatch.setattr(R, "XRPL_TESTNET_SEED", kp.generate_seed())
+    monkeypatch.setattr(R, "AsyncJsonRpcClient", _FakeLedger)
+    balances = iter([0.0, 100.0])                    # actNotFound after a reset, then funded
+    funded = []
+
+    async def fake_balance(client, addr):
+        return next(balances)
+
+    async def fake_fund(addr, xrp):
+        funded.append((addr, xrp))
+        return True
+
+    async def no_sleep(*a, **k):
+        return None
+    monkeypatch.setattr(R, "_testnet_balance_xrp", fake_balance)
+    monkeypatch.setattr(R, "_fund_testnet_wallet", fake_fund)
+    monkeypatch.setattr(R.asyncio, "sleep", no_sleep)
+    asyncio.run(R._check_testnet_signer())
+    assert len(funded) == 1 and R._testnet_signer_state["status"] == "ok"
+
+    monkeypatch.setattr(R, "_testnet_balance_xrp", lambda c, a: _coro(0.0))
+    monkeypatch.setattr(R, "_fund_testnet_wallet", lambda a, x: _coro(False))
+    asyncio.run(R._check_testnet_signer())
+    assert R._testnet_signer_state["status"] == "unfunded"
+
+
+async def _coro(v):
+    return v
