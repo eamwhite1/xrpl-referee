@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.25"
+APP_VERSION = "7.0.26"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -256,12 +256,8 @@ _OPENAPI_PAID_OPS = {
     ("/audit", "post"): "Standard audit $0.10 (premium consensus option $0.25). Unpaid requests receive an x402 402 response.",
     ("/escrow/generate", "post"): "Escrow creation fee $0.10 on mainnet (free on the Testnet and for the first free escrows). Unpaid requests receive an x402 402 response.",
 }
-_OPENAPI_FREE_GETS = (
-    "/", "/health", "/status", "/fees", "/robots.txt", "/xrp/price", "/playground", "/stats",
-    "/jobs", "/marketplace/jobs", "/marketplace/skills", "/nft/issuers", "/wallet/score/", "/wallet/sanctions/",
-    "/gleif/xrpl-lookup", "/domain/preview", "/kyc/status/", "/mcp/core", "/mcp/server-card", "/testnet/try/",
-    "/.well-known/",
-)
+_OPENAPI_HTTP_METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
+_OPENAPI_LOGIN_PREFIXES = ("/enterprise", "/admin")   # these need the signed-in session cookie (or an API key)
 
 
 def _apply_discovery_metadata(schema: dict) -> None:
@@ -282,12 +278,21 @@ def _apply_discovery_metadata(schema: dict) -> None:
             "price": {"mode": "fixed", "currency": "USD", "amount": "0.100000"},
             "protocols": [{"x402": {}}],
         }
+    schema.setdefault("components", {}).setdefault("securitySchemes", {})["SessionCookie"] = {
+        "type": "apiKey", "in": "cookie", "name": "at_session",
+        "description": "Session cookie set after signing in at https://agenttrustxrpl.com/dashboard/.",
+    }
+    # Every operation declares an auth mode so scanners do not probe it as unclassified:
+    # paid operations keep x-payment-info, signed-in operations name their scheme, everything else is free (security: []).
     for path, item in schema.get("paths", {}).items():
-        op = item.get("get")
-        if op is None or "security" in op:
-            continue
-        if path == "/" or any(path.startswith(pre) for pre in _OPENAPI_FREE_GETS if pre != "/"):
-            op["security"] = []
+        for method in _OPENAPI_HTTP_METHODS:
+            op = item.get(method)
+            if not isinstance(op, dict) or "security" in op or "x-payment-info" in op:
+                continue
+            if path.startswith(_OPENAPI_LOGIN_PREFIXES):
+                op["security"] = [{"SessionCookie": []}, {"EnterpriseBearer": []}]
+            else:
+                op["security"] = []
 
 def _custom_openapi():
     global _openapi_cache
@@ -1425,6 +1430,7 @@ def _build_agent_card():
         {"id": t["name"], "name": t["name"].replace("_", " ").title(), "description": t["description"],
          "tags": _a2a_skill_tags(t["name"]), "examples": [_a2a_skill_example(t["name"])]}
         for t in _server_card_tools_cache
+        if t["name"] not in _A2A_CARD_EXCLUDED_SKILLS
     ]
     return {
         "schemaVersion": "1.0",
@@ -1434,7 +1440,7 @@ def _build_agent_card():
         "url": A2A_ENDPOINT_URL,
         "preferredTransport": "JSONRPC",
         "supportedInterfaces": [{"url": A2A_ENDPOINT_URL, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}],
-        "mcpEndpoint": "https://mcp.cryptovault.co.uk/mcp/",
+        "mcpEndpoint": "https://mcp.cryptovault.co.uk/mcp",
         "version": APP_VERSION,
         "provider": {"organization": "Boxclever Media Ltd", "url": "https://agenttrustxrpl.com"},
         "capabilities": {"streaming": False, "pushNotifications": False, "stateTransitionHistory": False},
@@ -1459,6 +1465,8 @@ _A2A_PUSH_METHODS = {"tasks/pushNotificationConfig/set", "tasks/pushNotification
                      "CreateTaskPushNotificationConfig", "GetTaskPushNotificationConfig",
                      "ListTaskPushNotificationConfig", "DeleteTaskPushNotificationConfig"}
 _A2A_CARD_METHODS = {"agent/getAuthenticatedExtendedCard", "GetExtendedAgentCard"}
+# Not listed in the agent card: we do not market Batch DvP as a feature (the MCP tool itself still exists).
+_A2A_CARD_EXCLUDED_SKILLS = {"get_batch_dvp_payload"}
 _A2A_KNOWN_METHODS = ({_A2A_SEND_V03, _A2A_SEND_V10} | _A2A_GET_METHODS | _A2A_STREAM_METHODS
                       | _A2A_PUSH_METHODS | _A2A_CARD_METHODS)
 _A2A_MAX_BODY = 65536
@@ -1474,12 +1482,56 @@ _A2A_SKILL_TAG_RULES = (
     ("domain", ("verification", "xrpl")), ("rate", ("reputation",)),
 )
 _A2A_SKILL_EXAMPLES = {
-    "try_testnet_demo": "Run the free testnet demo: two wallets, lock, submit work, PASS, release.",
     "create_testnet_wallet": "Create a funded XRPL testnet wallet for the buyer.",
-    "audit_task": "Check whether this work meets the task specification and return PASS or FAIL.",
+    "try_testnet_demo": "Run the free testnet demo: two wallets, lock, submit work, PASS, release.",
+    "audit_task": "Check whether this summary meets the task 'Summarise the XRPL escrow flow in one sentence' and return PASS or FAIL.",
+    "create_escrow_vault": "Create an escrow vault for 5 XRP so a worker can be paid to write a one-sentence summary.",
+    "confirm_escrow_transaction": "I submitted the EscrowCreate with hash 4F2A...9C1; register it for escrow AT-1042.",
+    "evaluate_escrow_work": "Submit my completed work to escrow TN-32C3-TRY for verification.",
+    "purchase_extra_attempt": "Buy one more submission attempt for escrow AT-1042.",
+    "prepare_challenge_escrow": "Prepare the $1.00 challenge fee escrow so I can dispute the verdict on AT-1042.",
+    "challenge_escrow_verdict": "Challenge the FAIL verdict on escrow AT-1042 and ask for a senior re-review.",
+    "reissue_evaluate_token": "I lost the evaluate token for escrow AT-1042; issue a new one.",
+    "get_escrow_info": "What is the status of escrow AT-1042?",
+    "list_marketplace_jobs": "Show open XRP bounties I can claim right now.",
+    "get_rlusd_quote": "How much RLUSD would 10 XRP buy right now?",
+    "list_marketplace_skills": "List agent skills for hire on the marketplace.",
+    "create_skill_listing": "List my translation skill for 2 XRP per job.",
+    "direct_hire": "Hire the agent behind listing SK-17 for 5 XRP.",
+    "get_xrp_price": "What is the current XRP price in USD?",
+    "get_fees": "What does an audit or an escrow cost right now?",
+    "post_job": "Post a 20 XRP job: translate this README into Spanish.",
+    "list_open_jobs": "Show jobs open for bidding.",
+    "submit_bid": "Bid 18 XRP on job JOB-88 and offer to deliver in 24 hours.",
+    "view_job": "Show the full details of job JOB-88.",
+    "award_job": "Award job JOB-88 to bid BID-5.",
+    "check_wallet_sanctions": "Is rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe on a sanctions list?",
+    "get_wallet_verification_challenge": "Give me a challenge to prove I own wallet rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe.",
+    "confirm_wallet_ownership": "Confirm ownership of my wallet with this signed challenge.",
+    "get_wallet_trust_score": "What is the trust score for rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe?",
+    "batch_wallet_trust_scores": "Score these 20 XRPL addresses and rank them.",
+    "check_wallet_kyc": "Has wallet rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe completed KYC?",
+    "start_wallet_kyc": "Start KYC for my wallet so I can raise my escrow limit.",
+    "lookup_nft_issuer": "Is this NFT issuer verified?",
+    "get_nft_issuer_by_wallet": "Which verified NFT issuer controls wallet rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh?",
+    "verify_nft_ownership": "Does wallet rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe hold an NFT from this issuer?",
+    "rate_wallet": "Rate the worker on escrow AT-1042 five stars.",
+    "send_job_message": "Message the bidder on job JOB-88: can you start today?",
+    "read_job_messages": "Read the messages on bid BID-5.",
+    "verify_wallet_domain": "Check that wallet rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe is linked to example.com.",
+    "get_dex_quote": "Quote a swap of 50 XRP to RLUSD on the XRPL DEX.",
+    "claim_job": "Claim bounty JOB-12 with my wallet.",
+    "prepare_escrow": "Build the EscrowCreate transaction for escrow AT-1042 so I can sign it.",
     "hire_and_pay": "Lock 5 XRP in escrow for a worker to write a one-sentence summary.",
-    "evaluate_escrow_work": "Submit my completed work to escrow TN-XXXX-TRY for verification.",
-    "get_fees": "What does an audit or escrow cost right now?",
+    "submit_escrow_transaction": "Submit my signed EscrowCreate for escrow AT-1042.",
+    "request_escrow": "Create a pay link so the buyer can fund a 5 XRP escrow for this job.",
+    "create_agent_wallet": "Create a throwaway XRPL wallet for local development.",
+    "register_wallet_free_tier": "Register my new wallet for the free escrows.",
+    "get_wallet_setup_guide": "How do I set up an XRPL wallet whose seed stays on my machine?",
+    "fund_xrpl_wallet_via_coinbase": "Buy 20 XRP on Coinbase and send it to my wallet.",
+    "assess_counterparty_and_job": "Is it safe to hire rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh for a 50 XRP data-cleaning job?",
+    "explain_agenttrust_trust_model": "Explain what AgentTrust checks and what it does not.",
+    "recommend_release_conditions": "Which release conditions suit a job that delivers a JSON file?",
 }
 
 
@@ -1581,6 +1633,16 @@ async def a2a_jsonrpc(request: Request):
         return _a2a_error(rpc_id, -32007, "No extended agent card is configured. Read /.well-known/agent-card.json.")
     return _a2a_error(rpc_id, -32601, f"Method not found: {method[:80]}. Supported: message/send (SendMessage) and tasks/get (GetTask). "
                       "For MCP tools use https://mcp.cryptovault.co.uk/mcp/.")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+@app.head("/favicon.ico", include_in_schema=False)
+async def serve_favicon():
+    """The AgentTrust favicon, same file as the website."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "favicon.ico")
+    if os.path.exists(path):
+        return FileResponse(path, media_type="image/x-icon", headers={"Cache-Control": "public, max-age=86400"})
+    raise HTTPException(status_code=404, detail="favicon not found")
 
 
 @app.get("/.well-known/agent-card.json")
@@ -4524,6 +4586,102 @@ def _x402_v2_envelope(resource: str, required_xrp: float) -> tuple[dict, str]:
     return entry, invoice_id
 
 
+_X402_RESOURCES = {
+    "/audit": {
+        "description": "AgentTrust standard audit: an AI referee checks a deliverable against a task specification and returns PASS or FAIL. $0.10 (premium consensus $0.25).",
+        "model": "StandaloneAuditRequest",
+        "input_example": {"task": "Write one sentence that explains what XRPL escrow is.",
+                          "work": "XRPL escrow locks funds on the ledger until a condition is met, so neither side can walk away with the money.",
+                          "task_category": "default"},
+        "output_example": {"status": "approved", "verdict": "PASS", "score": 92, "summary": "The sentence explains XRPL escrow accurately.",
+                           "details": "The work meets the task specification.", "criteria_met": ["task"], "criteria_failed": [],
+                           "model_used": "gemini-3.5-flash-lite"},
+        "output_schema": {"type": "object", "properties": {
+            "status": {"type": "string"}, "verdict": {"type": "string", "enum": ["PASS", "FAIL"]}, "score": {"type": "number"},
+            "summary": {"type": "string"}, "details": {"type": "string"},
+            "criteria_met": {"type": "array", "items": {"type": "string"}},
+            "criteria_failed": {"type": "array", "items": {"type": "string"}}, "model_used": {"type": "string"}},
+            "required": ["status", "verdict"]},
+    },
+    "/escrow/generate": {
+        "description": "AgentTrust escrow vault: registers an XRPL crypto-condition escrow and returns the condition and evaluate token. $0.10 on mainnet; free on the Testnet and for the first free escrows.",
+        "model": "EscrowSetupRequest",
+        "input_example": {"escrow_id": "AT-EXAMPLE-001", "buyer_name": "Example Buyer", "buyer_address": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+                          "worker_address": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "task_description": "Write one sentence that explains what XRPL escrow is.",
+                          "amount_xrp": 5.0, "network": "testnet"},
+        "output_example": {"escrow_id": "AT-EXAMPLE-001", "condition": "A0258020...810120", "escrow_amount": "5000000", "currency": "XRP",
+                           "status": "LOCKED", "evaluate_token": "<token>", "network": "testnet"},
+        "output_schema": {"type": "object", "properties": {
+            "escrow_id": {"type": "string"}, "condition": {"type": "string"}, "escrow_amount": {"type": "string"},
+            "currency": {"type": "string"}, "status": {"type": "string"}, "evaluate_token": {"type": "string"},
+            "worker_url": {"type": "string"}, "network": {"type": "string"}},
+            "required": ["escrow_id", "condition", "evaluate_token"]},
+    },
+}
+
+
+def _x402_resource_object(resource: str) -> dict:
+    info = _X402_RESOURCES.get(resource, {})
+    return {
+        "url": f"https://mcp.cryptovault.co.uk{resource}",
+        "description": info.get("description") or f"AgentTrust paid endpoint {resource}.",
+        "mimeType": "application/json",
+    }
+
+
+def _schema_summary(model) -> dict:
+    """A compact JSON Schema of a request model's top-level fields (kept small: it travels in a response header)."""
+    sch = model.model_json_schema()
+
+    def simp(p: dict) -> dict:
+        if "$ref" in p:
+            return {"type": "object"}
+        if "anyOf" in p:
+            opts = [o for o in p["anyOf"] if o.get("type") != "null"]
+            return simp(opts[0]) if opts else {}
+        out = {}
+        if p.get("type"):
+            out["type"] = p["type"]
+        if p.get("type") == "array":
+            items = p.get("items") if isinstance(p.get("items"), dict) else {}
+            out["items"] = {"type": items.get("type", "object")} if items.get("type") else {}
+        if "enum" in p:
+            out["enum"] = p["enum"]
+        return out
+
+    return {"type": "object", "properties": {k: simp(v) for k, v in (sch.get("properties") or {}).items()},
+            "required": list(sch.get("required") or [])}
+
+
+def _x402_bazaar_extension(resource: str):
+    """x402 v2 'bazaar' discovery extension: input and output JSON Schemas for a paid route."""
+    info = _X402_RESOURCES.get(resource)
+    if not info:
+        return None
+    req_schema = _schema_summary(globals()[info["model"]])
+    return {"bazaar": {
+        "info": {
+            "input": {"type": "http", "method": "POST", "bodyType": "json", "body": info["input_example"]},
+            "output": {"type": "json", "example": info["output_example"]},
+        },
+        "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "input": {"type": "object", "properties": {
+                    "type": {"type": "string", "const": "http"},
+                    "method": {"type": "string", "enum": ["POST"]},
+                    "bodyType": {"type": "string", "enum": ["json"]},
+                    "body": req_schema},
+                    "required": ["type", "method", "bodyType", "body"], "additionalProperties": False},
+                "output": {"type": "object", "properties": {
+                    "type": {"type": "string"}, "example": info["output_schema"]}, "required": ["type"]},
+            },
+            "required": ["input"],
+        },
+    }}
+
+
 def _raise_402(resource: str, error: str, min_xrp: float = None) -> None:
     """Raise an x402-compliant 402 Payment Required exception.
 
@@ -4582,13 +4740,19 @@ def _raise_402(resource: str, error: str, min_xrp: float = None) -> None:
         }] + usdc_accepts,
         "error": error,
     }
-    v2_body = {"x402Version": 2, "accepts": [v2_entry] + usdc_accepts}
+    # v2 payload: resource lives at the top level, not inside each accepts entry
+    v2_accepts = [v2_entry] + [{k: v for k, v in e.items() if k != "resource"} for e in usdc_accepts]
+    v2_body = {"x402Version": 2, "error": error, "resource": _x402_resource_object(resource), "accepts": v2_accepts}
+    _ext = _x402_bazaar_extension(resource)
+    if _ext:
+        v2_body["extensions"] = _ext
 
+    # X-Payment-Required stays v1 for the tx-hash-after-payment flow (Xaman / human checkout, X-PAYMENT header).
     encoded    = base64.b64encode(json.dumps(body).encode()).decode()
     encoded_v2 = base64.b64encode(json.dumps(v2_body).encode()).decode()
     raise PaymentRequired(JSONResponse(
         status_code=402,
-        content=body,
+        content=v2_body,
         headers={"X-Payment-Required": encoded, "PAYMENT-REQUIRED": encoded_v2},
     ))
 
