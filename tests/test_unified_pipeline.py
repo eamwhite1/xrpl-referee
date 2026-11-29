@@ -2409,7 +2409,7 @@ def test_t91_create_order_is_signed_per_the_spec_and_the_preimage_stays_encrypte
     assert set(o) == {"orderId", "condition", "captureDeadline", "captureAuthorizer", "captureAuthorizerPublicKey", "orderSignature"}
     import re
     assert o["orderId"].startswith("ord_") and re.fullmatch(r"A0258020[0-9A-F]{64}810120", o["condition"])
-    assert 300 <= o["captureDeadline"] - int(time.time()) <= 700
+    assert 290 <= o["captureDeadline"] - int(time.time()) <= 310                       # the default lock is 300 s
     assert _spec_verify_order(o, seller.address) is True
     bad = dict(o, orderSignature=o["orderSignature"][:-2] + ("00" if o["orderSignature"][-2:] != "00" else "11"))
     assert _spec_verify_order(bad, seller.address) is False
