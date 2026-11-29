@@ -40,16 +40,16 @@ def test_t23_domain_normalisation():
 # ---------------------------------------------------------------------------
 
 def test_t24_version():
-    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.26."""
+    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.27."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     from referee import APP_VERSION
-    assert APP_VERSION == "7.0.26", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.26"
+    assert APP_VERSION == "7.0.27", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.27"
     server_json_path = os.path.join(repo_root, "server.json")
     if os.path.exists(server_json_path):
         with open(server_json_path) as f:
             sj = json.load(f)
-        assert sj["version"] == "7.0.26", f"server.json version={sj['version']!r}, expected 7.0.26"
+        assert sj["version"] == "7.0.27", f"server.json version={sj['version']!r}, expected 7.0.27"
 
 
 # ---------------------------------------------------------------------------
@@ -2141,3 +2141,62 @@ def test_t82_agent_card_examples_are_real_and_batch_dvp_is_not_listed():
         ex = sk["examples"][0]
         assert len(ex) > 20 and not ex.startswith("Use ") and ex.endswith((".", "?")), (sk["id"], ex)
     assert not card["mcpEndpoint"].endswith("/")
+
+
+# ---------------------------------------------------------------------------
+# v7.0.27 — /.well-known/x402 and trustline-merchant.txt for the XRPL AI Hub (T83-T86)
+# ---------------------------------------------------------------------------
+def test_t83_wellknown_x402_lists_exactly_the_paid_routes(env):
+    r = env.client.get("/.well-known/x402")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("application/json")
+    assert r.headers["access-control-allow-origin"] == "*" and "max-age=3600" in r.headers["cache-control"]
+    b = r.json()
+    assert b["x402Version"] == 2 and b["kind"] == "resource-server" and b["name"] == "AgentTrust"
+    assert len(b["description"]) < 140 and "XRPL escrow" in b["description"]
+    assert b["docs"] == "https://agenttrustxrpl.com/llms.txt" and b["contact"] == "hello@cryptovault.co.uk"
+    datetime.fromisoformat(b["updated"])
+    urls = {x["url"] for x in b["resources"]}
+    assert urls == {"https://mcp.cryptovault.co.uk" + p for p in R._X402_RESOURCES}
+    spec = _fresh_openapi()
+    paid = {p for p, v in spec["paths"].items() if "x-payment-info" in v.get("post", {})}
+    assert urls == {"https://mcp.cryptovault.co.uk" + p for p in paid}                     # cannot drift from the 402 routes
+    assert all(x["method"] == "POST" and x["name"] and x["description"] for x in b["resources"])
+    text = json.dumps(b).lower()
+    for banned in ("tamper-proof", "enterprise-grade", "smart escrow", "batch dvp", "rlusd escrow", "usdc escrow"):
+        assert banned not in text, banned
+
+
+def test_t84_every_listed_resource_answers_402_with_an_xrpl_v2_challenge(env, monkeypatch):
+    async def fee(premium=False):
+        return 0.25
+    monkeypatch.setattr(R, "get_required_fee_xrp", fee)
+    listed = env.client.get("/.well-known/x402").json()["resources"]
+    assert len(listed) >= 2
+    for res in listed:
+        path = res["url"].replace("https://mcp.cryptovault.co.uk", "")
+        r = env.client.post(path, json={})
+        assert r.status_code == 402, path
+        payload = _decode_402(r)
+        assert payload["x402Version"] == 2 and payload["resource"]["url"] == res["url"], path
+        assert any(a["network"] == "xrpl:0" and a["payTo"] == R.PROTOCOL_WALLET for a in payload["accepts"]), path
+
+
+def test_t85_trustline_merchant_file_is_the_public_payto_address_only(env, monkeypatch):
+    monkeypatch.setenv("TESTNET_SPONSOR_SEED", "sEdSecretSecretSecretSecretSecr")
+    monkeypatch.setenv("XRPL_SEED", "sEdAnotherSecretSecretSecretSecr")
+    r = env.client.get("/.well-known/trustline-merchant.txt")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/plain")
+    lines = r.text.strip().splitlines()
+    assert lines == ["xrpl:" + R.PROTOCOL_WALLET]
+    import re
+    assert not re.search(r"\bs[1-9A-HJ-NP-Za-km-z]{24,}\b", r.text) and "Secret" not in r.text
+    # the address is the same one the 402 pays to on xrpl:0
+    assert R._x402_v2_envelope("/audit", 0.25)[0]["payTo"] == R.PROTOCOL_WALLET
+
+
+def test_t86_well_known_routes_are_in_openapi_as_free_and_allowed_in_robots(env):
+    spec = _fresh_openapi()
+    for p in ("/.well-known/x402", "/.well-known/trustline-merchant.txt"):
+        assert spec["paths"][p]["get"]["security"] == [], p
+    robots = env.client.get("/robots.txt").text
+    assert "Allow: /.well-known/x402" in robots and "Allow: /.well-known/trustline-merchant.txt" in robots
