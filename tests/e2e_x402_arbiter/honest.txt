@@ -1,0 +1,16 @@
+
+> x402-xrpl-auth-capture-workspace@ testnet:e2e /tmp/claude-0/x402ref/repo
+> tsx --conditions=source scripts/e2e.ts honest
+
+
+=== honest ===
+PASS  paid the 402 and got the quote  {"status":200,"body":"{\"symbol\":\"XRP\",\"price\":2.4039,\"asOf\":\"2026-11-29T18:30:27.199Z\"}"}
+PASS  escrow locked  https://testnet.xrpl.org/transactions/614294D660911E57CE03EC5C584C8C5C61289D84E16997707FBD62D431FCB311
+PASS  receipt is signed by the trusted arbiter  rDPGh2LKG5JvsakLshhEbGppMskCkNADUX
+PASS  verdict PASS
+PASS  EscrowFinish validated  https://testnet.xrpl.org/transactions/C9DE3820C97ACFFC65B934FD991C6A304A6EF2E76A7E66B95251EEE801AF5A26
+PASS  seller balance rose by exactly the price  1000000 drops
+PASS  buyer paid price + EscrowCreate fee  1000012 drops
+PASS  escrow closed
+
+all checks passed

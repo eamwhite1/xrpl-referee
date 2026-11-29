@@ -32,11 +32,11 @@ package `x402-auth-capture-xrpl`). The buyer's XRP is locked in a native XRPL es
 ### `POST /orders`
 ```json
 {"network": "xrpl:1", "payTo": "rSELLER...", "amount": "1000000", "asset": "XRP", "resource": "https://seller.example/quote",
- "lockSeconds": 600,
+ "lockSeconds": 300,
  "terms": {"requirements": [{"gate": "regex", "pattern": "^OK:[a-z]+$"}], "ai_criteria": "The answer must be polite."}}
 ```
 Response `201`: `orderId`, `condition`, `captureDeadline`, `captureAuthorizer`, `captureAuthorizerPublicKey`, `orderSignature`.
-`lockSeconds` is optional: 300 to 604800, default 600. Testnet orders are free. On mainnet the seller pays the $0.10 verification
+`lockSeconds` is optional: 300 to 604800, default 300. Testnet orders are free. On mainnet the seller pays the $0.10 verification
 fee through the same x402 `402` response `/audit` returns (XRP on `xrpl:0`, or USDC on Base), unless the seller wallet still has
 free escrows left (new agent wallets get 3, including the AI check). Each fee transaction hash can be used once.
 Orders are rate limited per client IP (120 an hour) and per seller address (60 an hour).

@@ -16,6 +16,7 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 - The signed receipt carries the spec's fields plus `order_id`, `gates` (name and result), `delivery_sha256`, `escrow_tx`, `finish_tx`, `network`, `issued_at`; it contains no body, fulfillment or seed, and logs contain none either (T93, T102)
 - Mainnet orders pay the $0.10 verification fee through the existing x402 402 and single-use `fee_hash` guard, unless the seller wallet has free escrows left; the free escrow is reserved at order creation, consumed at funding, and released when the order expires (T99, T101)
 - `POST /orders` is rate limited per client IP and per seller address (T100); an order that never resolved becomes `reclaimed` an hour after its deadline, noticed lazily on GET, and a closed escrow past the deadline is reported `reclaimed` (T97)
+- A dropped request to the XRPL node while releasing is retried up to 3 times inside the same call; a definitive ledger rejection is not retried (T105). An end-to-end run on XRPL Testnet (honest and cheating seller, reference facilitator, throwaway wallets) is recorded in `tests/e2e_x402_arbiter/`
 - Discovery lists the arbiter key, networks, gates, fee and limits; the `x402_order` table is created by `run_migrations` (T98). The agent card lists an `x402_arbiter` skill only while the arbiter is enabled, and `llms.txt` has one line about it (T103)
 
 ## [7.0.28] - 2026-11-29

@@ -2288,6 +2288,7 @@ def _x402_setup(env, monkeypatch, enabled=True):
     _X402Ledger.txs, _X402Ledger.escrows = {}, {}
     import x402_arbiter
     monkeypatch.setattr(x402_arbiter, "FUNDING_LOOKUP_DELAY_SECONDS", 0)
+    monkeypatch.setattr(x402_arbiter, "FINISH_RETRY_DELAY_SECONDS", 0)
     monkeypatch.setattr(x402_arbiter, "_order_buckets", {})
     monkeypatch.setattr(R, "AsyncJsonRpcClient", _X402Ledger)
     monkeypatch.setattr(R, "_xrpl_url_for_network", lambda n: "http://127.0.0.1:1")
@@ -2685,7 +2686,7 @@ def test_t96_a_failed_release_stays_passed_and_a_retry_completes_it_exactly_once
     assert second["verdict"] == "PASS" and second["finishTxHash"] == "F1" * 32 and _spec_verify_receipt(second)
     assert env.client.get(f"/x402/arbiter/orders/{o['orderId']}").json()["status"] == "finished"
     third = _deliver(env, o, seller, "OK:fine").json()
-    assert third == second and state["calls"] == 2 and len(env.finishes_x402) == 1             # a third try never releases again
+    assert third == second and state["calls"] == 4 and len(env.finishes_x402) == 1             # 3 failed attempts, then 1 success; a third try never releases again
     assert "actNotFound: signer" not in caplog.text or "A0228020" not in caplog.text
 
 
@@ -2881,3 +2882,29 @@ def test_t104_docs_state_the_truth_and_carry_a_seller_snippet():
         assert needle.lower() in doc.lower(), needle
     for banned in ("tamper-proof", "enterprise-grade", "smart escrow", "batch dvp", "rlusd escrow", "usdc escrow", "spend cap"):
         assert banned not in doc.lower(), banned
+
+
+def test_t105_a_dropped_request_is_retried_inside_the_call_but_a_ledger_rejection_is_not(env, monkeypatch):
+    Wallet = _x402_setup(env, monkeypatch)
+    seller = Wallet.create()
+    ok_submit = R.async_submit_and_wait
+    state = {"calls": 0, "mode": "drop_once"}
+
+    async def flaky(tx, client, wallet):
+        state["calls"] += 1
+        if state["mode"] == "drop_once" and state["calls"] == 1:
+            raise RuntimeError("request dropped")
+        if state["mode"] == "reject":
+            from xrpl.asyncio.transaction.reliable_submission import XRPLReliableSubmissionException
+            raise XRPLReliableSubmissionException("tecNO_PERMISSION")
+        return await ok_submit(tx, client, wallet)
+    monkeypatch.setattr(R, "async_submit_and_wait", flaky)
+    o = _x402_order(env, seller).json()
+    _x402_fund(env, o, seller)
+    rc = _deliver(env, o, seller, "OK:fine").json()
+    assert rc["verdict"] == "PASS" and rc["finishTxHash"] == "F1" * 32 and state["calls"] == 2         # dropped once, then released in the same call
+    state.update(calls=0, mode="reject")
+    o2 = _x402_order(env, seller).json()
+    _x402_fund(env, o2, seller, seq=9)
+    rc2 = _deliver(env, o2, seller, "OK:fine").json()
+    assert "finishTxHash" not in rc2 and state["calls"] == 1                                          # a definitive rejection is not hammered

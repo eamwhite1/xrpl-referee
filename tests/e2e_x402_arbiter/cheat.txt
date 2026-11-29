@@ -1,0 +1,19 @@
+
+> x402-xrpl-auth-capture-workspace@ testnet:e2e /tmp/claude-0/x402ref/repo
+> tsx --conditions=source scripts/e2e.ts cheat
+
+
+=== cheat ===
+PASS  paid the 402 and got the quote  {"status":200,"body":"{\"symbol\":\"XRP\",\"price\":-1,\"asOf\":\"2019-01-01T00:00:00Z\",\"note\":\"trust me\"}"}
+PASS  escrow locked  https://testnet.xrpl.org/transactions/1E9C223A08F6886E93B52E94C767B5E3DC0323F0044EACEF61FEA34E2D96B7E0
+PASS  receipt is signed by the trusted arbiter  rDPGh2LKG5JvsakLshhEbGppMskCkNADUX
+PASS  verdict FAIL  g1 (json_schema): The delivery is not valid JSON that satisfies the required schema.
+PASS  no EscrowFinish
+PASS  escrow still held after FAIL
+      waiting for the deadline and the facilitator's watcher (about 3 minutes)...
+FAIL  watcher reclaimed the escrow
+PASS  buyer is back to start minus the EscrowCreate fee  12 drops (fee 12)
+PASS  seller received nothing  0 drops
+
+1 check(s) failed
+ ELIFECYCLE  Command failed with exit code 1.

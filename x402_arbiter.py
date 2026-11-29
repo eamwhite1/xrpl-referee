@@ -75,7 +75,7 @@ FINISH_MARGIN_SECONDS = 60          # deliveries are only judged (and finished) 
 FUNDING_MIN_REMAINING_SECONDS = 120  # an escrow must still have at least this long to run when it is recorded
 CANCEL_AFTER_TOLERANCE_SECONDS = 5
 ORDER_EXPIRY_GRACE_SECONDS = 3600    # an order that never resolved becomes `reclaimed` this long after its deadline
-DEFAULT_LOCK_SECONDS = 600
+DEFAULT_LOCK_SECONDS = 300           # the stock buyer client accepts at most 600 s; stay well inside it
 MIN_LOCK_SECONDS = 300
 MAX_LOCK_SECONDS = 7 * 24 * 3600
 MAX_BODY_CHARS = 262144
@@ -93,6 +93,8 @@ ORDERS_PER_HOUR_PER_IP = 120
 ORDERS_PER_HOUR_PER_SELLER = 60
 FUNDING_LOOKUP_ATTEMPTS = 4          # the facilitator settles, then tells us; the ledger node may need a moment to show the transaction
 FUNDING_LOOKUP_DELAY_SECONDS = 2.0
+FINISH_ATTEMPTS = 3                  # a public XRPL node sometimes drops a request; retry before telling the caller to resend
+FINISH_RETRY_DELAY_SECONDS = 3.0
 
 router = APIRouter(prefix="/x402/arbiter", tags=["x402-arbiter"],
                    include_in_schema=os.getenv("X402_ARBITER_ENABLED", "") == "1")
@@ -686,13 +688,21 @@ async def _finish_and_receipt(db, row, wallet, d_hash: str, gates: list) -> dict
     if row.finish_tx_hash:                                           # never release twice
         finish_hash = row.finish_tx_hash
     else:
-        try:
-            fulfillment = _ref().decrypt_fulfillment(row.fulfillment_encrypted)
-            finish_hash = await _submit_finish(row.network, row.buyer, int(row.escrow_sequence), fulfillment, row.condition)
-            fulfillment = None
-        except Exception as e:                                       # never log the fulfillment; the error type is enough
-            logger.warning("x402 arbiter EscrowFinish failed for %s: %s", row.id, type(e).__name__)
-            reason = f"EscrowFinish did not validate ({type(e).__name__}); send the same delivery again to retry the release"
+        fulfillment = _ref().decrypt_fulfillment(row.fulfillment_encrypted)
+        last_error = None
+        for attempt in range(FINISH_ATTEMPTS):
+            try:
+                finish_hash = await _submit_finish(row.network, row.buyer, int(row.escrow_sequence), fulfillment, row.condition)
+                break
+            except Exception as e:                                   # never log the fulfillment; the error type is enough
+                last_error = type(e).__name__
+                logger.warning("x402 arbiter EscrowFinish attempt %s failed for %s: %s", attempt + 1, row.id, last_error)
+                if last_error == "XRPLReliableSubmissionException" or attempt == FINISH_ATTEMPTS - 1:
+                    break                                            # a definitive ledger rejection, or out of attempts
+                await asyncio.sleep(FINISH_RETRY_DELAY_SECONDS)
+        fulfillment = None
+        if not finish_hash:
+            reason = f"EscrowFinish did not validate ({last_error}); send the same delivery again to retry the release"
     if finish_hash:
         row.status, row.finish_tx_hash = "finished", finish_hash
     r = _receipt_for(wallet, row, "PASS", d_hash, gates, reason, None, finish_hash)
