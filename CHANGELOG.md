@@ -6,6 +6,16 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.29] - 2026-11-29
+### Added
+- AgentTrust as an arbiter for the x402 `auth-capture` scheme on XRPL, under `/x402/arbiter` (`POST /orders`, `GET /orders/{id}`, `POST /orders/{id}/funding`, `POST /orders/{id}/delivery`, `GET /.well-known`). Off unless `X402_ARBITER_ENABLED=1` and `X402_ARBITER_SEED` are set; every route then answers 503 `x402 arbiter not enabled` (T90). Mainnet (`xrpl:0`) also needs `X402_ARBITER_MAINNET=1`. XRP only; docs in `docs/x402-arbiter.md`
+- Orders carry code gates (`exact_match`, `regex`, `sha256_of`, `json_schema`) and optional `ai_criteria`; an order with no gate, a non-XRP asset or a bad address is rejected, and orders are signed per the spec with the arbiter key. The preimage is stored encrypted and never returned or logged (T91)
+- Seller and buyer are checked with OFAC SDN screening; mainnet orders use the existing escrow cap (T91)
+- Funding is verified on the ledger against the order's destination, amount, condition and CancelAfter (T92)
+- A seller-signed delivery is judged by the code gates, then the AI only if they pass; PASS releases the escrow and returns a signed receipt, the same delivery returns the same receipt, FAIL, equivocation, wrong signer and expired orders never release (T93, T94, T95)
+- A failed release after PASS is retried when the same delivery is resubmitted; unavailable AI leaves the order untouched for a retry (T95, T96)
+- Order status reports `reclaimed` once the escrow has closed past its deadline (T97); discovery lists the arbiter key, networks, gates and fee, and the `x402_order` table is created by `run_migrations` (T98)
+
 ## [7.0.28] - 2026-11-29
 ### Added
 - Every testnet PASS now carries `next_step`: "Ready for real XRP", pointing at `register_wallet_free_tier` (claim the free mainnet escrows) and `fund_xrpl_wallet_via_coinbase`, with a link to `llms.txt`. It is added by `POST /evaluate` (so the MCP `evaluate_escrow_work` tool gets it), by the `/try` sandbox submit and by the `/testnet/demo` result once released. The free escrow count is `FREE_AUDIT_LIMIT`, the same setting `/fees` reports. Mainnet PASS and every FAIL are unchanged (T87, T88, T89)

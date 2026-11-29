@@ -40,16 +40,16 @@ def test_t23_domain_normalisation():
 # ---------------------------------------------------------------------------
 
 def test_t24_version():
-    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.28."""
+    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.29."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     from referee import APP_VERSION
-    assert APP_VERSION == "7.0.28", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.28"
+    assert APP_VERSION == "7.0.29", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.29"
     server_json_path = os.path.join(repo_root, "server.json")
     if os.path.exists(server_json_path):
         with open(server_json_path) as f:
             sj = json.load(f)
-        assert sj["version"] == "7.0.28", f"server.json version={sj['version']!r}, expected 7.0.28"
+        assert sj["version"] == "7.0.29", f"server.json version={sj['version']!r}, expected 7.0.29"
 
 
 # ---------------------------------------------------------------------------
@@ -2248,3 +2248,390 @@ def test_t89_the_try_sandbox_pass_has_next_step_and_a_fail_does_not(env):
     sid, eid = seed_try_session(env)
     bad = submit(env, sid, "hello", False).json()
     assert bad["verdict"] == "FAIL" and "next_step" not in bad
+
+
+# ---------------------------------------------------------------------------
+# v7.0.29 — AgentTrust as an arbiter for x402 auth-capture on XRPL (T90-T98)
+# ---------------------------------------------------------------------------
+import time
+import types as _types
+
+_X402_KEY = "ab" * 32
+
+
+class _X402Ledger:
+    """AsyncJsonRpcClient stand-in: escrows live in a dict; EscrowFinish is recorded, never sent."""
+    escrows: dict = {}
+
+    def __init__(self, *a, **k): pass
+
+    async def request(self, req):
+        e = req.escrow
+        node = _X402Ledger.escrows.get((e.owner, e.seq))
+        return _types.SimpleNamespace(result={"node": node} if node else {"error": "entryNotFound"})
+
+
+def _x402_setup(env, monkeypatch, enabled=True):
+    from xrpl import CryptoAlgorithm
+    from xrpl.core import keypairs
+    from xrpl.wallet import Wallet
+    if enabled:
+        monkeypatch.setenv("X402_ARBITER_ENABLED", "1")
+        monkeypatch.setenv("X402_ARBITER_SEED", keypairs.generate_seed(algorithm=CryptoAlgorithm.ED25519))
+    monkeypatch.delenv("X402_ARBITER_MAINNET", raising=False)
+    monkeypatch.setattr(R, "_RAW_ENC_KEY", _X402_KEY)
+    _X402Ledger.escrows = {}
+    monkeypatch.setattr(R, "AsyncJsonRpcClient", _X402Ledger)
+    monkeypatch.setattr(R, "_xrpl_url_for_network", lambda n: "http://127.0.0.1:1")
+    signer = Wallet.create()
+    monkeypatch.setattr(R, "_referee_wallet_for_network", lambda n: signer)
+    finishes = []
+
+    async def fake_submit(tx, client, wallet):
+        finishes.append(tx)
+        return _types.SimpleNamespace(result={"hash": "F1" * 32})
+    monkeypatch.setattr(R, "async_submit_and_wait", fake_submit)
+    env.finishes_x402 = finishes
+    return Wallet
+
+
+def _x402_order(env, seller, gates=None, **extra):
+    body = {"network": "xrpl:1", "payTo": seller.address, "amount": "1000000", "asset": "XRP", "resource": "https://seller.example/quote",
+            "terms": {"requirements": gates or [{"gate": "regex", "pattern": "^OK:[a-z]+$"}]}, **extra}
+    return env.client.post("/x402/arbiter/orders", json=body)
+
+
+def _x402_fund(env, order, buyer_addr="rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe", seq=7, node=None):
+    o = order if isinstance(order, dict) else order.json()
+    _X402Ledger.escrows[(buyer_addr, seq)] = node or {"Destination": env.x402_seller, "Amount": "1000000",
+                                                      "Condition": o["condition"], "CancelAfter": o["captureDeadline"] - 946684800}
+    return env.client.post(f"/x402/arbiter/orders/{o['orderId']}/funding", json={"owner": buyer_addr, "offerSequence": seq, "txHash": "AA" * 32})
+
+
+def _seller_delivery(seller, order_id, body, **over):
+    from xrpl.core import keypairs
+    h = hashlib.sha256(f"{order_id}\n{body}".encode()).hexdigest().upper()
+    sig = keypairs.sign(bytes.fromhex(h), seller.private_key)
+    return {"body": body, "sellerSignature": sig, "sellerPublicKey": seller.public_key, "submittedBy": "buyer", **over}
+
+
+def _spec_verify_order(o, seller_addr):
+    """Independent of the module: the spec's order signature rule."""
+    from xrpl.core import keypairs
+    terms = {"domain": "x402-auth-capture-xrpl-order-v1", "network": "xrpl:1", "orderId": o["orderId"], "condition": o["condition"].upper(),
+             "captureDeadline": o["captureDeadline"], "captureAuthorizer": o["captureAuthorizer"], "payTo": seller_addr,
+             "amount": "1000000", "asset": "XRP"}
+    digest = hashlib.sha256(json.dumps(terms, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).digest()
+    assert keypairs.derive_classic_address(o["captureAuthorizerPublicKey"]) == o["captureAuthorizer"]
+    return keypairs.is_valid_message(digest, bytes.fromhex(o["orderSignature"]), o["captureAuthorizerPublicKey"])
+
+
+def _spec_verify_receipt(r):
+    from xrpl.core import keypairs
+    fields = {k: v for k, v in r.items() if k != "signature"}
+    digest = hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).digest()
+    return keypairs.is_valid_message(digest, bytes.fromhex(r["signature"]), r["signerPublicKey"])
+
+
+def test_t90_the_arbiter_is_off_unless_enabled(env, monkeypatch):
+    monkeypatch.delenv("X402_ARBITER_ENABLED", raising=False)
+    monkeypatch.delenv("X402_ARBITER_SEED", raising=False)
+    for method, path in [("post", "/orders"), ("get", "/orders/ord_x"), ("post", "/orders/ord_x/funding"),
+                         ("post", "/orders/ord_x/delivery"), ("get", "/.well-known")]:
+        r = getattr(env.client, method)("/x402/arbiter" + path, **({"json": {}} if method == "post" else {}))
+        assert r.status_code == 503 and r.json() == {"error": "x402 arbiter not enabled"}, path
+    monkeypatch.setenv("X402_ARBITER_ENABLED", "1")                                   # enabled but no signing key: still off
+    assert env.client.get("/x402/arbiter/.well-known").status_code == 503
+    _x402_setup(env, monkeypatch)
+    from xrpl.wallet import Wallet
+    r = env.client.post("/x402/arbiter/orders", json={"network": "xrpl:0", "payTo": Wallet.create().address, "amount": "1000000", "asset": "XRP",
+                                                     "terms": {"requirements": [{"gate": "regex", "pattern": "x"}]}})
+    assert r.status_code == 403 and "mainnet" in r.json()["error"]                    # xrpl:0 needs X402_ARBITER_MAINNET=1
+
+
+def test_t91_create_order_is_signed_per_the_spec_and_the_preimage_stays_encrypted(env, monkeypatch, caplog):
+    Wallet = _x402_setup(env, monkeypatch)
+    seller = Wallet.create()
+    r = _x402_order(env, seller)
+    assert r.status_code == 201, r.text
+    o = r.json()
+    assert set(o) == {"orderId", "condition", "captureDeadline", "captureAuthorizer", "captureAuthorizerPublicKey", "orderSignature"}
+    import re
+    assert o["orderId"].startswith("ord_") and re.fullmatch(r"A0258020[0-9A-F]{64}810120", o["condition"])
+    assert 90 <= o["captureDeadline"] - int(time.time()) <= 700
+    assert _spec_verify_order(o, seller.address) is True
+    bad = dict(o, orderSignature=o["orderSignature"][:-2] + ("00" if o["orderSignature"][-2:] != "00" else "11"))
+    assert _spec_verify_order(bad, seller.address) is False
+    with env.SL() as d:
+        row = d.query(R.X402Order).filter(R.X402Order.id == o["orderId"]).first()
+        assert row.fulfillment_encrypted.startswith("enc:v1:") and row.status == "created"
+        ful = R.decrypt_fulfillment(row.fulfillment_encrypted)
+        assert "A0258020" + hashlib.sha256(bytes.fromhex(ful[8:])).hexdigest().upper() + "810120" == o["condition"]
+    assert ful not in r.text and ful not in caplog.text
+    assert env.client.get(f"/x402/arbiter/orders/{o['orderId']}").json()["status"] == "created"
+    assert ful not in env.client.get(f"/x402/arbiter/orders/{o['orderId']}").text
+    assert env.client.get("/x402/arbiter/orders/ord_nope").status_code == 404
+
+
+def test_t91_orders_without_a_checkable_requirement_or_with_bad_input_are_rejected(env, monkeypatch):
+    Wallet = _x402_setup(env, monkeypatch)
+    seller = Wallet.create()
+    base = {"network": "xrpl:1", "payTo": seller.address, "amount": "1000000", "asset": "XRP"}
+    post = lambda **kw: env.client.post("/x402/arbiter/orders", json={**base, **kw})
+    assert post().status_code == 422                                                              # no requirement at all
+    assert post(terms={"ai_criteria": "is it good"}).status_code == 422                            # AI alone is not a gate
+    assert post(terms={"requirements": []}).status_code == 422
+    assert post(terms={"requirements": [{"gate": "wat"}]}).status_code == 422
+    assert post(terms={"requirements": [{"gate": "regex"}]}).status_code == 422                    # missing pattern
+    assert post(terms={"requirements": [{"gate": "regex", "pattern": "a", "x": 1}]}).status_code == 422
+    assert post(terms={"requirements": [{"gate": "regex", "pattern": "(a+)+$" + "x" * 200}]}).status_code == 422
+    gate = {"terms": {"requirements": [{"gate": "exact_match", "expected_value": "hi"}]}}
+    assert post(**gate, asset="RLUSD").status_code == 400
+    assert post(**gate, amount="0").status_code == 400 and post(**gate, amount="1.5").status_code == 400
+    assert post(**gate, payTo="notanaddress").status_code == 400
+    assert post(**gate, network="eip155:1").status_code == 400
+    assert post(**gate, lockSeconds=5).status_code == 400
+    assert post(**gate).status_code == 201
+    assert post(terms={"requirements": [{"gate": "exact_match", "expected_value": "hi"}], "ai_criteria": "x" * 2000}).status_code == 422
+    ok = post(terms={"requirements": [{"gate": "sha256_of", "expected_hash": "ab" * 32}, {"gate": "json_schema", "schema": {"type": "object"}}],
+                     "ai_criteria": "The answer is polite."})
+    assert ok.status_code == 201
+
+
+def test_t91_sanctioned_sellers_are_refused_and_nothing_is_stored(env, monkeypatch):
+    Wallet = _x402_setup(env, monkeypatch)
+    seller = Wallet.create()
+    monkeypatch.setitem(R._ofac_sanctioned_xrpl, seller.address, "TEST ENTITY")
+    r = _x402_order(env, seller)
+    assert r.status_code == 403 and "OFAC SDN" in r.json()["error"]
+    with env.SL() as d:
+        assert d.query(R.X402Order).count() == 0
+
+
+def test_t91_mainnet_orders_use_the_existing_escrow_cap(env, monkeypatch):
+    Wallet = _x402_setup(env, monkeypatch)
+    monkeypatch.setenv("X402_ARBITER_MAINNET", "1")
+
+    async def price():
+        return 2.0
+    monkeypatch.setattr(R, "_get_xrp_price_usd", price)
+    seller = Wallet.create()
+    body = {"network": "xrpl:0", "payTo": seller.address, "amount": str(2_000 * 1_000_000), "asset": "XRP",
+            "terms": {"requirements": [{"gate": "regex", "pattern": "x"}]}}
+    assert env.client.post("/x402/arbiter/orders", json=body).status_code in (403, 451)         # $4,000 is over the default cap
+    body["amount"] = str(10 * 1_000_000)
+    assert env.client.post("/x402/arbiter/orders", json=body).status_code == 201
+
+
+def test_t92_funding_is_verified_on_the_ledger(env, monkeypatch):
+    Wallet = _x402_setup(env, monkeypatch)
+    seller = Wallet.create()
+    env.x402_seller = seller.address
+    o = _x402_order(env, seller).json()
+    good = {"Destination": seller.address, "Amount": "1000000", "Condition": o["condition"], "CancelAfter": o["captureDeadline"] - 946684800}
+    for key, wrong in [("Destination", "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"), ("Amount", "999999"),
+                       ("Condition", "A0258020" + "00" * 32 + "810120"), ("CancelAfter", good["CancelAfter"] + 1)]:
+        assert _x402_fund(env, o, node={**good, key: wrong}).status_code == 422, key
+    _X402Ledger.escrows = {}
+    assert env.client.post(f"/x402/arbiter/orders/{o['orderId']}/funding",
+                           json={"owner": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe", "offerSequence": 7, "txHash": "AA" * 32}).status_code == 422
+    assert env.client.post(f"/x402/arbiter/orders/{o['orderId']}/funding", json={"owner": "r"}).status_code == 400
+    r = _x402_fund(env, o)
+    assert r.status_code == 200 and r.json()["status"] == "funded"
+    assert r.json()["escrow"] == {"owner": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe", "offerSequence": 7, "txHash": "AA" * 32}
+    assert _x402_fund(env, o).status_code == 200                                                  # same escrow again: idempotent
+    assert _x402_fund(env, o, seq=8).status_code == 409                                           # a different escrow
+    monkeypatch.setitem(R._ofac_sanctioned_xrpl, "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "TEST")
+    o2 = _x402_order(env, seller).json()
+    assert _x402_fund(env, o2, buyer_addr="rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh").status_code == 403
+
+
+def test_t93_a_good_delivery_passes_releases_and_returns_a_signed_receipt(env, monkeypatch, caplog):
+    Wallet = _x402_setup(env, monkeypatch)
+    seller = Wallet.create()
+    env.x402_seller = seller.address
+    o = _x402_order(env, seller).json()
+    assert env.client.post(f"/x402/arbiter/orders/{o['orderId']}/delivery", json=_seller_delivery(seller, o["orderId"], "OK:fine")).status_code == 409   # not funded
+    _x402_fund(env, o)
+    r = env.client.post(f"/x402/arbiter/orders/{o['orderId']}/delivery", json=_seller_delivery(seller, o["orderId"], "OK:fine"))
+    assert r.status_code == 200, r.text
+    rc = r.json()
+    assert rc["verdict"] == "PASS" and rc["finishTxHash"] == "F1" * 32 and rc["orderId"] == o["orderId"]
+    assert rc["escrow"] == {"owner": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe", "offerSequence": 7}
+    assert rc["signer"] == o["captureAuthorizer"] and _spec_verify_receipt(rc) is True
+    tampered = dict(rc, verdict="FAIL")
+    assert _spec_verify_receipt(tampered) is False
+    assert len(env.finishes_x402) == 1
+    tx = env.finishes_x402[0]
+    assert tx.owner == "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe" and tx.offer_sequence == 7 and tx.condition == o["condition"]
+    assert tx.fulfillment.startswith("A0228020") and hashlib.sha256(bytes.fromhex(tx.fulfillment[8:])).hexdigest().upper() == o["condition"][8:72]
+    assert tx.fulfillment not in r.text and tx.fulfillment not in caplog.text                       # the preimage is never returned or logged
+    again = env.client.post(f"/x402/arbiter/orders/{o['orderId']}/delivery", json=_seller_delivery(seller, o["orderId"], "OK:fine"))
+    assert again.json() == rc and len(env.finishes_x402) == 1                                         # the same delivery again: same receipt, one finish
+    view = env.client.get(f"/x402/arbiter/orders/{o['orderId']}").json()
+    assert view["status"] == "finished" and tx.fulfillment not in json.dumps(view)
+
+
+def test_t94_bad_deliveries_fail_or_are_rejected_without_releasing(env, monkeypatch):
+    Wallet = _x402_setup(env, monkeypatch)
+    seller = Wallet.create()
+    env.x402_seller = seller.address
+    o = _x402_order(env, seller).json()
+    _x402_fund(env, o)
+    url = f"/x402/arbiter/orders/{o['orderId']}/delivery"
+    other = Wallet.create()
+    assert env.client.post(url, json=_seller_delivery(other, o["orderId"], "OK:fine")).status_code == 422          # signer is not payTo
+    forged = _seller_delivery(seller, o["orderId"], "OK:fine")
+    forged["body"] = "OK:other"
+    assert env.client.post(url, json=forged).status_code == 422                                                       # signature does not cover these bytes
+    assert env.client.post(url, json={"body": "x"}).status_code == 400
+    r = env.client.post(url, json=_seller_delivery(seller, o["orderId"], "garbage 123"))
+    rc = r.json()
+    assert r.status_code == 200 and rc["verdict"] == "FAIL" and "g1" in rc["reason"] and _spec_verify_receipt(rc)
+    assert env.finishes_x402 == []
+    assert env.client.get(f"/x402/arbiter/orders/{o['orderId']}").json()["status"] == "failed"
+    eq = env.client.post(url, json=_seller_delivery(seller, o["orderId"], "OK:fine")).json()                          # a second signed body: equivocation
+    assert eq["verdict"] == "FAIL" and "two different deliveries" in eq["reason"] and env.finishes_x402 == []
+    big = env.client.post(url, json=_seller_delivery(seller, o["orderId"], "x" * 300000))
+    assert big.status_code == 413
+
+
+def test_t94_an_expired_order_is_not_judged_and_a_late_pass_does_not_finish(env, monkeypatch):
+    Wallet = _x402_setup(env, monkeypatch)
+    seller = Wallet.create()
+    env.x402_seller = seller.address
+    o = _x402_order(env, seller).json()
+    _x402_fund(env, o)
+    with env.SL() as d:
+        row = d.query(R.X402Order).filter(R.X402Order.id == o["orderId"]).first()
+        row.cancel_after = int(time.time()) + 10                                                                     # inside the 20 s finish margin
+        d.commit()
+    rc = env.client.post(f"/x402/arbiter/orders/{o['orderId']}/delivery", json=_seller_delivery(seller, o["orderId"], "OK:fine")).json()
+    assert rc["verdict"] == "PASS" and "finishTxHash" not in rc and "refund" in rc["reason"] and env.finishes_x402 == []
+    o2 = _x402_order(env, seller).json()
+    _x402_fund(env, o2, seq=9)
+    with env.SL() as d:
+        row = d.query(R.X402Order).filter(R.X402Order.id == o2["orderId"]).first()
+        row.cancel_after = int(time.time()) - 5
+        d.commit()
+    assert env.client.post(f"/x402/arbiter/orders/{o2['orderId']}/delivery", json=_seller_delivery(seller, o2["orderId"], "OK:fine")).status_code == 409
+
+
+def test_t95_ai_criteria_run_only_after_the_code_gates_pass(env, monkeypatch):
+    Wallet = _x402_setup(env, monkeypatch)
+    seller = Wallet.create()
+    env.x402_seller = seller.address
+    ai_calls = []
+
+    async def fake_ai(**kw):
+        ai_calls.append(kw)
+        return {"criteria_results": [{"criterion_id": "ai1", "verdict": env.ai_verdict, "reasoning": "stub reasoning"}], "_usage": {}}
+    monkeypatch.setattr(R, "_run_structured_audit", fake_ai)
+    monkeypatch.setattr(R, "_free_ai_reserve", lambda path, ip: _async_value((True, "ok", "rid")))
+
+    async def done(*a, **k):
+        return None
+    monkeypatch.setattr(R, "_free_ai_complete", done)
+    gates = [{"gate": "regex", "pattern": "^OK:[a-z]+$"}]
+    mk = lambda: (lambda o: (_x402_fund(env, o, seq=len(_X402Ledger.escrows) + 1), o)[1])(
+        _x402_order(env, seller, terms={"requirements": gates, "ai_criteria": "The answer must be polite."}).json())
+    env.ai_verdict = "PASS"
+    o = mk()
+    r = env.client.post(f"/x402/arbiter/orders/{o['orderId']}/delivery", json=_seller_delivery(seller, o["orderId"], "garbage 1")).json()
+    assert r["verdict"] == "FAIL" and ai_calls == []                                                                  # a failed gate never reaches the AI
+    o = mk()
+    r = env.client.post(f"/x402/arbiter/orders/{o['orderId']}/delivery", json=_seller_delivery(seller, o["orderId"], "OK:fine")).json()
+    assert r["verdict"] == "PASS" and len(ai_calls) == 1 and ai_calls[0]["free_tier"] is True and ai_calls[0]["task"] == "The answer must be polite."
+    env.ai_verdict = "FAIL"
+    o = mk()
+    r = env.client.post(f"/x402/arbiter/orders/{o['orderId']}/delivery", json=_seller_delivery(seller, o["orderId"], "OK:fine")).json()
+    assert r["verdict"] == "FAIL" and r["reason"].startswith("ai_criteria:") and len(env.finishes_x402) == 1
+
+
+async def _async_value(v):
+    return v
+
+
+def test_t95_when_the_ai_is_unavailable_the_order_is_untouched_and_can_be_retried(env, monkeypatch):
+    Wallet = _x402_setup(env, monkeypatch)
+    seller = Wallet.create()
+    env.x402_seller = seller.address
+    state = {"fail": True}
+
+    async def flaky_ai(**kw):
+        if state["fail"]:
+            raise RuntimeError("gemini down")
+        return {"criteria_results": [{"criterion_id": "ai1", "verdict": "PASS", "reasoning": "ok"}], "_usage": {}}
+    monkeypatch.setattr(R, "_run_structured_audit", flaky_ai)
+    monkeypatch.setattr(R, "_free_ai_reserve", lambda path, ip: _async_value((True, "ok", "rid")))
+
+    async def done(*a, **k):
+        return None
+    monkeypatch.setattr(R, "_free_ai_complete", done)
+    o = _x402_order(env, seller, terms={"requirements": [{"gate": "regex", "pattern": "^OK"}], "ai_criteria": "Be nice."}).json()
+    _x402_fund(env, o)
+    url = f"/x402/arbiter/orders/{o['orderId']}/delivery"
+    r = env.client.post(url, json=_seller_delivery(seller, o["orderId"], "OK:fine"))
+    assert r.status_code == 503 and r.json()["retry_after"] == 300
+    assert env.client.get(f"/x402/arbiter/orders/{o['orderId']}").json()["status"] == "funded" and env.finishes_x402 == []
+    state["fail"] = False
+    assert env.client.post(url, json=_seller_delivery(seller, o["orderId"], "OK:fine")).json()["verdict"] == "PASS"
+
+
+def test_t96_a_failed_release_is_retried_when_the_same_delivery_is_resubmitted(env, monkeypatch):
+    Wallet = _x402_setup(env, monkeypatch)
+    seller = Wallet.create()
+    env.x402_seller = seller.address
+    ok_submit = R.async_submit_and_wait
+    state = {"fail": True}
+
+    async def flaky(tx, client, wallet):
+        if state["fail"]:
+            raise RuntimeError("actNotFound: signer wiped")
+        return await ok_submit(tx, client, wallet)
+    monkeypatch.setattr(R, "async_submit_and_wait", flaky)
+    o = _x402_order(env, seller).json()
+    _x402_fund(env, o)
+    url = f"/x402/arbiter/orders/{o['orderId']}/delivery"
+    first = env.client.post(url, json=_seller_delivery(seller, o["orderId"], "OK:fine")).json()
+    assert first["verdict"] == "PASS" and "finishTxHash" not in first and "resubmit" in first["reason"]
+    assert env.client.get(f"/x402/arbiter/orders/{o['orderId']}").json()["status"] == "passed"
+    state["fail"] = False
+    second = env.client.post(url, json=_seller_delivery(seller, o["orderId"], "OK:fine")).json()
+    assert second["verdict"] == "PASS" and second["finishTxHash"] == "F1" * 32 and _spec_verify_receipt(second)
+    assert env.client.get(f"/x402/arbiter/orders/{o['orderId']}").json()["status"] == "finished"
+
+
+def test_t97_a_closed_escrow_past_the_deadline_is_reported_as_reclaimed(env, monkeypatch):
+    Wallet = _x402_setup(env, monkeypatch)
+    seller = Wallet.create()
+    env.x402_seller = seller.address
+    o = _x402_order(env, seller).json()
+    _x402_fund(env, o)
+    assert env.client.get(f"/x402/arbiter/orders/{o['orderId']}").json()["status"] == "funded"
+    _X402Ledger.escrows = {}                                                                                           # the escrow was cancelled on the ledger
+    assert env.client.get(f"/x402/arbiter/orders/{o['orderId']}").json()["status"] == "funded"                       # before the deadline: unchanged
+    with env.SL() as d:
+        row = d.query(R.X402Order).filter(R.X402Order.id == o["orderId"]).first()
+        row.cancel_after = int(time.time()) - 5
+        d.commit()
+    assert env.client.get(f"/x402/arbiter/orders/{o['orderId']}").json()["status"] == "reclaimed"
+
+
+def test_t98_discovery_and_the_table_and_health(env, monkeypatch):
+    _x402_setup(env, monkeypatch)
+    d = env.client.get("/x402/arbiter/.well-known").json()
+    assert d["scheme"] == "auth-capture" and d["networks"] == ["xrpl:1"] and d["assets"] == ["XRP"]
+    assert d["gates"] == ["exact_match", "regex", "sha256_of", "json_schema"] and d["fee"]["amount"] == "0"
+    assert d["captureAuthorizer"].startswith("r") and d["captureAuthorizerPublicKey"]
+    assert "seed" not in json.dumps(d).lower() and "secret" not in json.dumps(d).lower()
+    monkeypatch.setenv("X402_ARBITER_MAINNET", "1")
+    assert env.client.get("/x402/arbiter/.well-known").json()["networks"] == ["xrpl:1", "xrpl:0"]
+    cols = {c["name"] for c in __import__("sqlalchemy").inspect(env.engine).get_columns("x402_order")}
+    assert {"id", "network", "buyer", "seller", "amount_drops", "condition", "fulfillment_encrypted", "cancel_after", "requirements_json",
+            "status", "escrow_tx_hash", "verdict_json", "receipt_json", "created_at"} <= cols
+    src = open(os.path.join(os.path.dirname(R.__file__), "referee.py")).read()
+    for col in cols:
+        assert f"x402_order ADD COLUMN IF NOT EXISTS {col}" in src or col in ("id", "network", "seller", "amount_drops", "condition", "fulfillment_encrypted", "cancel_after", "status"), col
+    h = env.client.get("/health")
+    assert h.status_code == 200 and "x402" not in h.text.lower()                                                         # /health is unchanged and DB-free

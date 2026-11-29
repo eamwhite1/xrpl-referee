@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.28"
+APP_VERSION = "7.0.29"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -57,7 +57,7 @@ from xrpl.utils import xrp_to_drops
 # XUMM SDK removed — using direct HTTP calls instead (no dependency conflict)
 
 # Database Imports
-from sqlalchemy import create_engine, Column, Integer, String, Float, DateTime, Boolean, Text, text, or_, Numeric
+from sqlalchemy import create_engine, Column, Integer, String, Float, DateTime, Boolean, Text, text, or_, Numeric, BigInteger
 from sqlalchemy.dialects.postgresql import JSONB, ARRAY
 from sqlalchemy.exc import OperationalError as SAOperationalError, InterfaceError as SAInterfaceError, DBAPIError as SADBAPIError
 from sqlalchemy.ext.declarative import declarative_base
@@ -318,6 +318,13 @@ def _custom_openapi():
     return schema
 
 app.openapi = _custom_openapi
+
+# x402 auth-capture arbiter adapter (off unless X402_ARBITER_ENABLED=1; see x402_arbiter.py)
+try:
+    from x402_arbiter import router as _x402_arbiter_router
+    app.router.routes.extend(_x402_arbiter_router.routes)   # plain routes, like every other @app route (app.routes stays path-addressable)
+except Exception as _x402_err:  # never let an optional adapter stop the API from starting
+    logger.error(f"x402 arbiter adapter not loaded: {_x402_err}", exc_info=True)
 
 
 @app.exception_handler(PaymentRequired)
@@ -2759,6 +2766,29 @@ class SanctionsLog(Base):
     raw_response   = Column(Text, nullable=True)     # JSON blob from screening provider
 
 
+class X402Order(Base):
+    """An x402 auth-capture order held by the AgentTrust arbiter (x402_arbiter.py). The preimage is stored encrypted."""
+    __tablename__ = "x402_order"
+    id                    = Column(String, primary_key=True)
+    network               = Column(String, nullable=False)             # xrpl:0 or xrpl:1
+    buyer                 = Column(String, nullable=True)              # escrow owner, known once funded
+    seller                = Column(String, nullable=False)             # payTo
+    amount_drops          = Column(String, nullable=False)
+    condition             = Column(String, nullable=False)
+    fulfillment_encrypted = Column(Text, nullable=False)
+    cancel_after          = Column(BigInteger, nullable=False)        # captureDeadline, unix seconds
+    requirements_json     = Column(Text, nullable=True)
+    status                = Column(String, nullable=False, default="created")
+    escrow_tx_hash        = Column(String, nullable=True)
+    escrow_sequence       = Column(BigInteger, nullable=True)
+    resource              = Column(String, nullable=True)
+    delivery_hash         = Column(String, nullable=True)
+    finish_tx_hash        = Column(String, nullable=True)
+    verdict_json          = Column(Text, nullable=True)
+    receipt_json          = Column(Text, nullable=True)
+    created_at            = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
 class KycRecord(Base):
     """KYC verification records — one row per verified wallet operator. Method: didit."""
     __tablename__ = "kyc_record"
@@ -3455,6 +3485,36 @@ def run_migrations():
         # v9 columns — escrow_owner tracks who signed EscrowCreate (buyer or referee)
         "ALTER TABLE escrow_vault ADD COLUMN IF NOT EXISTS escrow_owner           VARCHAR",
         # v10 tables — job board + bidding (no funds held by referee)
+        """CREATE TABLE IF NOT EXISTS x402_order (
+            id                    VARCHAR PRIMARY KEY,
+            network               VARCHAR NOT NULL,
+            buyer                 VARCHAR,
+            seller                VARCHAR NOT NULL,
+            amount_drops          VARCHAR NOT NULL,
+            condition             VARCHAR NOT NULL,
+            fulfillment_encrypted TEXT    NOT NULL,
+            cancel_after          BIGINT  NOT NULL,
+            requirements_json     TEXT,
+            status                VARCHAR NOT NULL DEFAULT 'created',
+            escrow_tx_hash        VARCHAR,
+            escrow_sequence       BIGINT,
+            resource              VARCHAR,
+            delivery_hash         VARCHAR,
+            finish_tx_hash        VARCHAR,
+            verdict_json          TEXT,
+            receipt_json          TEXT,
+            created_at            TIMESTAMP
+        )""",
+        "ALTER TABLE x402_order ADD COLUMN IF NOT EXISTS buyer                 VARCHAR",
+        "ALTER TABLE x402_order ADD COLUMN IF NOT EXISTS requirements_json     TEXT",
+        "ALTER TABLE x402_order ADD COLUMN IF NOT EXISTS escrow_tx_hash        VARCHAR",
+        "ALTER TABLE x402_order ADD COLUMN IF NOT EXISTS escrow_sequence       BIGINT",
+        "ALTER TABLE x402_order ADD COLUMN IF NOT EXISTS resource              VARCHAR",
+        "ALTER TABLE x402_order ADD COLUMN IF NOT EXISTS delivery_hash         VARCHAR",
+        "ALTER TABLE x402_order ADD COLUMN IF NOT EXISTS finish_tx_hash        VARCHAR",
+        "ALTER TABLE x402_order ADD COLUMN IF NOT EXISTS verdict_json          TEXT",
+        "ALTER TABLE x402_order ADD COLUMN IF NOT EXISTS receipt_json          TEXT",
+        "ALTER TABLE x402_order ADD COLUMN IF NOT EXISTS created_at            TIMESTAMP",
         """CREATE TABLE IF NOT EXISTS job_posting (
             id              VARCHAR PRIMARY KEY,
             title           VARCHAR NOT NULL,
@@ -4501,6 +4561,14 @@ def _get_aesgcm() -> "AESGCM | None":
     except ValueError as e:
         logger.error(f"❌ FULFILLMENT_ENCRYPTION_KEY is not valid hex: {e}")
         return None
+
+def _new_preimage_condition() -> tuple:
+    """A fresh PREIMAGE-SHA-256 pair, the same encoding /escrow/generate uses.
+    Returns (condition_hex, fulfillment_hex), both uppercase: A0258020<sha256>810120 and A0228020<preimage>."""
+    preimage = secrets.token_bytes(32)
+    return ("A0258020" + hashlib.sha256(preimage).hexdigest().upper() + "810120",
+            "A0228020" + preimage.hex().upper())
+
 
 def encrypt_fulfillment(plaintext: str) -> str:
     """
