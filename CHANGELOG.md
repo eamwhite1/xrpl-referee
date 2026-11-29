@@ -6,6 +6,10 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.28] - 2026-11-29
+### Added
+- Every testnet PASS now carries `next_step`: "Ready for real XRP", pointing at `register_wallet_free_tier` (claim the free mainnet escrows) and `fund_xrpl_wallet_via_coinbase`, with a link to `llms.txt`. It is added by `POST /evaluate` (so the MCP `evaluate_escrow_work` tool gets it), by the `/try` sandbox submit and by the `/testnet/demo` result once released. The free escrow count is `FREE_AUDIT_LIMIT`, the same setting `/fees` reports. Mainnet PASS and every FAIL are unchanged (T87, T88, T89)
+
 ## [7.0.27] - 2026-11-29
 ### Added
 - `GET /.well-known/x402`: public x402 resource-server descriptor (x402Version 2, name, description, one resource per paid route, docs, contact, updated) for the XRPL AI Hub. The resource list, the OpenAPI `x-payment-info` and the 402 `resource` object are all generated from one config (`_X402_RESOURCES`), so they cannot drift apart (T83, T84)
