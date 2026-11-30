@@ -1,0 +1,9 @@
+escrow locked https://testnet.xrpl.org/transactions/8E1E964B36BEB9092B5EAD8CCA6E0A9276F8B8482D0A780A86F8D83B7404DBDA
+watching escrow rGVrsKiepc93GWoUhpHideAUTrspiYKt2o:96566 (order ord_1397923d3aba3d24)
+escrow locked https://testnet.xrpl.org/transactions/614294D660911E57CE03EC5C584C8C5C61289D84E16997707FBD62D431FCB311
+watching escrow rGVrsKiepc93GWoUhpHideAUTrspiYKt2o:96567 (order ord_7ee83906b6ca130c)
+escrow locked https://testnet.xrpl.org/transactions/1E9C223A08F6886E93B52E94C767B5E3DC0323F0044EACEF61FEA34E2D96B7E0
+watching escrow rGVrsKiepc93GWoUhpHideAUTrspiYKt2o:96568 (order ord_1a59671685dfe558)
+escrow rGVrsKiepc93GWoUhpHideAUTrspiYKt2o:96566 already closed; no reclaim needed
+escrow rGVrsKiepc93GWoUhpHideAUTrspiYKt2o:96567 already closed; no reclaim needed
+reclaimed rGVrsKiepc93GWoUhpHideAUTrspiYKt2o:96568 https://testnet.xrpl.org/transactions/A6D273BD0BE286EE0F1D6AFB01304E034B6FF4BDA6AE5F8F39B1A64E779B89FB

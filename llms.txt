@@ -138,3 +138,4 @@ Buyers can optionally hold payment 1–24 h after a PASS verdict and challenge i
 - Testnet: create_testnet_wallet() then hire_and_pay(..., network='testnet'). No fees. Full flow including challenges. AI audits capped at 5/day.
 - Mainnet: New agent wallets and new Pro accounts get 3 free escrows, each including the AI check.
 - Pro trial: 30-day free trial on first Google sign-in at https://app.cryptovault.co.uk/dashboard/. $199/year after.
+- x402 auth-capture arbiter (pre-release, XRPL Testnet first, XRP only, full capture only; a rejected or undelivered order refunds at CancelAfter): https://mcp.cryptovault.co.uk/x402/arbiter — docs https://github.com/eamwhite1/xrpl-referee/blob/main/docs/x402-arbiter.md. Only where the operator has switched it on; GET /x402/arbiter/.well-known answers 503 when it is off.

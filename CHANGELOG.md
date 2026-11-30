@@ -6,6 +6,19 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.29] - 2026-11-29
+### Added
+- AgentTrust as an arbiter for the x402 `auth-capture` scheme on XRPL, under `/x402/arbiter` (`POST /orders`, `GET /orders/{id}`, `POST /orders/{id}/funding`, `POST /orders/{id}/delivery`, `GET /.well-known`). Pre-release: XRPL Testnet first, XRP only, full capture only, refund at CancelAfter. Off unless `X402_ARBITER_ENABLED=1` and `X402_ARBITER_SEED` are set; every route then answers 503 `x402 arbiter not enabled` (T90). Mainnet (`xrpl:0`) also needs `X402_ARBITER_MAINNET=1` (T90). Docs in `docs/x402-arbiter.md` (T104)
+- Orders carry code gates (`exact_match`, `regex`, `sha256_of`, `json_schema`) and optional `ai_criteria`; an order with no gate, a non-XRP asset or a bad address is rejected; orders are signed per the spec with the dedicated arbiter key; the preimage is stored encrypted and never returned or logged (T91)
+- Seller and buyer are checked with OFAC SDN screening (T91, T92)
+- Funding fetches the `EscrowCreate` from the validated ledger and checks TransactionType, result, Account, Destination, Amount, Condition, FinishAfter, CancelAfter (not earlier than the deadline, at least 120 s away) and Sequence; a mismatch is a 422 naming the field and leaves the order `created`; the same hash twice returns the same 200 (T92)
+- A seller-signed delivery is judged only while the order is `funded` and before CancelAfter minus 60 s (T95); a forged signature or the wrong public key is a 422 (T94). Code gates run first and a failed gate never calls the AI or releases anything (T94); `ai_criteria` run only if the gates pass, and an unavailable AI leaves the order `funded` for a retry (T95). PASS releases the escrow once; a failed release leaves the order `passed` and the same delivery again completes it exactly once (T93, T96)
+- The signed receipt carries the spec's fields plus `order_id`, `gates` (name and result), `delivery_sha256`, `escrow_tx`, `finish_tx`, `network`, `issued_at`; it contains no body, fulfillment or seed, and logs contain none either (T93, T102)
+- Mainnet orders pay the $0.10 verification fee through the existing x402 402 and single-use `fee_hash` guard, unless the seller wallet has free escrows left; the free escrow is reserved at order creation, consumed at funding, and released when the order expires (T99, T101)
+- `POST /orders` is rate limited per client IP and per seller address (T100); an order that never resolved becomes `reclaimed` an hour after its deadline, noticed lazily on GET, and a closed escrow past the deadline is reported `reclaimed` (T97)
+- A dropped request to the XRPL node while releasing is retried up to 3 times inside the same call; a definitive ledger rejection is not retried (T105). An end-to-end run on XRPL Testnet (honest and cheating seller, reference facilitator, throwaway wallets) is recorded in `tests/e2e_x402_arbiter/`
+- Discovery lists the arbiter key, networks, gates, fee and limits; the `x402_order` table is created by `run_migrations` (T98). The agent card lists an `x402_arbiter` skill only while the arbiter is enabled, and `llms.txt` has one line about it (T103)
+
 ## [7.0.28] - 2026-11-29
 ### Added
 - Every testnet PASS now carries `next_step`: "Ready for real XRP", pointing at `register_wallet_free_tier` (claim the free mainnet escrows) and `fund_xrpl_wallet_via_coinbase`, with a link to `llms.txt`. It is added by `POST /evaluate` (so the MCP `evaluate_escrow_work` tool gets it), by the `/try` sandbox submit and by the `/testnet/demo` result once released. The free escrow count is `FREE_AUDIT_LIMIT`, the same setting `/fees` reports. Mainnet PASS and every FAIL are unchanged (T87, T88, T89)
