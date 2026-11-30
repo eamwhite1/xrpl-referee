@@ -6,6 +6,14 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.30] - 2026-11-30
+### Fixed
+- NFT delivery-versus-payment on the Testnet: `POST /escrow/{id}/nft-offer` and `GET /escrow/{id}/nft-status` looked the offer and the buyer's NFTs up on mainnet, so a valid testnet offer answered `objectNotFound`. They now use the vault's network (testnet RPC for testnet vaults, with no need for `XRPL_TESTNET_SEED`; mainnet unchanged) (T106)
+- `GET /escrow/{id}/nft-status` answered `{"nft_dvp": false}` for a DvP vault that had no offer yet. It now reports `pending_offer` (or `awaiting_pass` before the work has passed) (T107)
+- The MCP tool `get_batch_dvp_payload` crashed with `name '_http_get' is not defined`. It now calls the referee like the other tools and raises `request_failed http_<status>` on an error (T109)
+- `nft_dvp=true` with `require_ai_audit=false` is accepted without another gate, and such a vault no longer calls the AI at evaluation: the on-chain transfer is the check (T108)
+- `GET /escrow/{id}/batch-dvp-payload` also returns `batch_tx_xrpl_json`, the Batch in XRPL JSON (for xrpl.js and Xaman), next to the existing xrpl-py model dict in `batch_tx_json`. Batch DvP on the Testnet is still untested end to end; the route builds the transaction without any ledger call (T110)
+
 ## [7.0.29] - 2026-11-29
 ### Added
 - AgentTrust as an arbiter for the x402 `auth-capture` scheme on XRPL, under `/x402/arbiter` (`POST /orders`, `GET /orders/{id}`, `POST /orders/{id}/funding`, `POST /orders/{id}/delivery`, `GET /.well-known`). Pre-release: XRPL Testnet first, XRP only, full capture only, refund at CancelAfter. Off unless `X402_ARBITER_ENABLED=1` and `X402_ARBITER_SEED` are set; every route then answers 503 `x402 arbiter not enabled` (T90). Mainnet (`xrpl:0`) also needs `X402_ARBITER_MAINNET=1` (T90). Docs in `docs/x402-arbiter.md` (T104)

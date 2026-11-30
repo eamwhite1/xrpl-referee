@@ -3881,8 +3881,11 @@ async def get_batch_dvp_payload(
     3. Sign the Batch tx with your buyer wallet
     4. Submit to XRPL — NFT arrives and payment releases atomically
     """
-    res = await _http_get(f"{REFEREE_BASE}/escrow/{escrow_id}/batch-dvp-payload")
-    return res
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        res = await client.get(f"{REFEREE_BASE}/escrow/{escrow_id}/batch-dvp-payload")
+        if not res.is_success:
+            raise RuntimeError(f"request_failed http_{res.status_code}: {res.text}")
+        return res.json()
 
 
 @mcp.prompt()

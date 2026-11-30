@@ -40,16 +40,16 @@ def test_t23_domain_normalisation():
 # ---------------------------------------------------------------------------
 
 def test_t24_version():
-    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.29."""
+    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.30."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     from referee import APP_VERSION
-    assert APP_VERSION == "7.0.29", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.29"
+    assert APP_VERSION == "7.0.30", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.30"
     server_json_path = os.path.join(repo_root, "server.json")
     if os.path.exists(server_json_path):
         with open(server_json_path) as f:
             sj = json.load(f)
-        assert sj["version"] == "7.0.29", f"server.json version={sj['version']!r}, expected 7.0.29"
+        assert sj["version"] == "7.0.30", f"server.json version={sj['version']!r}, expected 7.0.30"
 
 
 # ---------------------------------------------------------------------------
@@ -2908,3 +2908,129 @@ def test_t105_a_dropped_request_is_retried_inside_the_call_but_a_ledger_rejectio
     _x402_fund(env, o2, seller, seq=9)
     rc2 = _deliver(env, o2, seller, "OK:fine").json()
     assert "finishTxHash" not in rc2 and state["calls"] == 1                                          # a definitive rejection is not hammered
+
+
+# ---------------------------------------------------------------------------
+# v7.0.30 — NFT DvP on the Testnet (T106-T110)
+# ---------------------------------------------------------------------------
+class _XrplJsonRpc:
+    """httpx.AsyncClient stand-in for the XRPL JSON-RPC: records the URL and method, answers a testnet sell offer."""
+    calls: list = []
+    seller, buyer, nft = "", "", ""
+
+    def __init__(self, *a, **k): pass
+    async def __aenter__(self): return self
+    async def __aexit__(self, *a): return False
+
+    async def post(self, url, json=None, **k):
+        _XrplJsonRpc.calls.append((url, json["method"]))
+        if json["method"] == "nft_sell_offers":
+            if "testnet" not in url:                                   # the object only exists on the testnet
+                return _types.SimpleNamespace(json=lambda: {"result": {"status": "error", "error": "objectNotFound", "error_message": "The requested object was not found."}})
+            return _types.SimpleNamespace(json=lambda: {"result": {"offers": [
+                {"destination": _XrplJsonRpc.buyer, "amount": "0", "nft_offer_index": "AB" * 32, "owner": _XrplJsonRpc.seller}]}})
+        return _types.SimpleNamespace(json=lambda: {"result": {"account_nfts": [{"NFTokenID": _XrplJsonRpc.nft}]} if "testnet" in url else {"result": {"account_nfts": []}}})
+
+
+def _dvp_vault(env, network):
+    eid, token = seed_vault(env, network=network, source=None, status="PASS_AWAITING_NFT", require_ai=False, criteria=None, nft_dvp=True)
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        v.buyer_address, v.worker_address, v.nft_dvp_status = _addr(), _addr(), "pending_offer"
+        _XrplJsonRpc.buyer, _XrplJsonRpc.seller = v.buyer_address, v.worker_address
+        d.commit()
+    return eid
+
+
+def test_t106_a_testnet_nft_offer_is_looked_up_on_the_testnet_even_without_a_testnet_signer_seed(env, monkeypatch):
+    monkeypatch.setattr(R, "XRPL_TESTNET_SEED", None)                     # _xrpl_url_for_network would answer 503 here
+    monkeypatch.setattr(R.httpx, "AsyncClient", _XrplJsonRpc)
+    _XrplJsonRpc.calls, _XrplJsonRpc.nft = [], "0008" + "00" * 30
+    eid = _dvp_vault(env, "testnet")
+    r = env.client.post(f"/escrow/{eid}/nft-offer", json={"escrow_id": eid, "nft_token_id": _XrplJsonRpc.nft})
+    assert r.status_code == 200, r.text
+    assert _XrplJsonRpc.calls[0] == (R.XRPL_TESTNET_URL, "nft_sell_offers")
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        assert v.nft_dvp_token_id == _XrplJsonRpc.nft and v.nft_dvp_offer_id == "AB" * 32 and v.nft_dvp_status == "offer_created"
+    # the status poll also asks the testnet, and sees the NFT in the buyer's account there
+    monkeypatch.setattr(R, "_auto_finish_after_nft_accepted", lambda eid: _async_value(None))
+    st = env.client.get(f"/escrow/{eid}/nft-status").json()
+    assert st["status"] == "accepted" and (R.XRPL_TESTNET_URL, "account_nfts") in _XrplJsonRpc.calls
+
+
+def test_t106_a_mainnet_vault_still_uses_the_mainnet_url(env, monkeypatch):
+    monkeypatch.setattr(R.httpx, "AsyncClient", _XrplJsonRpc)
+    _XrplJsonRpc.calls, _XrplJsonRpc.nft = [], "0008" + "11" * 30
+    eid = _dvp_vault(env, "mainnet")
+    r = env.client.post(f"/escrow/{eid}/nft-offer", json={"escrow_id": eid, "nft_token_id": _XrplJsonRpc.nft})
+    assert r.status_code == 400 and "XRPL error" in r.json()["detail"]      # nothing on mainnet: a clean 400, as before
+    assert _XrplJsonRpc.calls == [(R.XRPL_URL, "nft_sell_offers")]
+
+
+def test_t107_nft_status_reports_pending_offer_for_a_dvp_vault_with_no_offer_yet(env):
+    eid = _dvp_vault(env, "testnet")
+    st = env.client.get(f"/escrow/{eid}/nft-status").json()
+    assert st["nft_dvp"] is True and st["status"] == "pending_offer" and "nft-offer" in st["message"]
+    plain, _ = seed_vault(env, network="testnet", source=None, status="LOCKED")
+    assert env.client.get(f"/escrow/{plain}/nft-status").json() == {"nft_dvp": False}
+    early, _ = seed_vault(env, network="testnet", source=None, status="LOCKED", nft_dvp=True)
+    st = env.client.get(f"/escrow/{early}/nft-status").json()
+    assert st["nft_dvp"] is True and st["status"] == "awaiting_pass"
+
+
+def test_t108_nft_dvp_alone_allows_the_ai_to_be_off_and_the_ai_is_then_not_called(env):
+    assert R._ai_off_allowed(_setup_req(nft_dvp=True)) is True
+    assert R._ai_off_allowed(_setup_req(nft_dvp=False)) is False
+    assert R._ai_off_allowed(_setup_req(nft_dvp=True, criteria=[{"id": "j1", "type": "judgment", "description": "x"}])) is True   # on-chain DvP is the check
+    eid, token = seed_vault(env, network="testnet", source=None, require_ai=False, criteria=None, task="Transfer the NFT", nft_dvp=True)
+    r = env.client.post("/evaluate", json={"escrow_id": eid, "work": "NFT offer created", "evaluate_token": token})
+    b = r.json()
+    assert r.status_code == 200 and b["verdict"] == "PASS" and b["status"] == "pass_awaiting_nft" and b["nft_dvp_required"] is True
+    assert b["checks_run"] == [] and len(env.gemini_calls) == 0                                  # no AI call for a pure on-chain DvP
+    with_ai, token2 = seed_vault(env, network="testnet", source=None, require_ai=True, criteria=None, task="Transfer the NFT", nft_dvp=True)
+    env.client.post("/evaluate", json={"escrow_id": with_ai, "work": "NFT offer created", "evaluate_token": token2})
+    assert len(env.gemini_calls) == 1                                                            # AI on: unchanged
+
+
+def _setup_req(**kw):
+    base = dict(require_nft_proof=False, required_nft_issuer=None, required_domain=None, required_vc_issuer_did=None,
+                criteria=None, nft_dvp=False)
+    base.update(kw)
+    return _types.SimpleNamespace(**base)
+
+
+def test_t109_the_mcp_batch_payload_tool_calls_the_referee_and_raises_on_errors():
+    import mcp_server
+    tool = getattr(mcp_server.get_batch_dvp_payload, "fn", mcp_server.get_batch_dvp_payload)
+    url = f"{mcp_server.REFEREE_BASE}/escrow/TN-DVP1-1130/batch-dvp-payload"
+    with respx.mock(assert_all_called=False) as router:
+        router.get(url).mock(return_value=httpx.Response(200, json={"xls56": True, "batch_tx_json": {"TransactionType": "Batch"}}))
+        out = asyncio.run(tool(escrow_id="TN-DVP1-1130"))
+        assert out["batch_tx_json"]["TransactionType"] == "Batch"
+    with respx.mock(assert_all_called=False) as router:
+        router.get(url).mock(return_value=httpx.Response(400, json={"detail": "No NFT sell offer registered yet."}))
+        with pytest.raises(RuntimeError) as ei:
+            asyncio.run(tool(escrow_id="TN-DVP1-1130"))
+        assert "http_400" in str(ei.value) and "No NFT sell offer" in str(ei.value)
+    assert "_http_get" not in open(os.path.join(os.path.dirname(R.__file__), "mcp_server.py")).read()
+
+
+def test_t110_the_batch_payload_route_builds_the_batch_without_any_xrpl_call(env, monkeypatch):
+    monkeypatch.setattr(R.httpx, "AsyncClient", _XrplJsonRpc)
+    _XrplJsonRpc.calls = []
+    eid = _dvp_vault(env, "testnet")
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        v.nft_dvp_offer_id, v.nft_dvp_token_id, v.nft_dvp_status = "AB" * 32, "0008" + "00" * 30, "offer_created"
+        d.commit()
+    r = env.client.get(f"/escrow/{eid}/batch-dvp-payload")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    from xrpl.models.transactions import Batch
+    xrpl_json = body["batch_tx_xrpl_json"]                                                          # the ledger JSON form
+    assert xrpl_json["TransactionType"] == "Batch" and xrpl_json["Account"] == body["batch_tx_json"]["account"]
+    assert [x["RawTransaction"]["TransactionType"] for x in xrpl_json["RawTransactions"]] == ["NFTokenAcceptOffer", "EscrowFinish"]
+    assert Batch.from_xrpl(xrpl_json).to_xrpl() == xrpl_json                                          # it round-trips through xrpl-py
+    assert body["batch_tx_json"]["transaction_type"] == "Batch"                                       # the existing model-dict form is unchanged
+    assert _XrplJsonRpc.calls == []

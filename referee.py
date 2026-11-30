@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.29"
+APP_VERSION = "7.0.30"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -9924,8 +9924,9 @@ async def create_challenge_fee_cancel_payload(req: ChallengeFeeCancelPayloadRequ
 # 15. ESCROW GENERATE — supports XRP and RLUSD
 # ---------------------------------------------------------------------------
 def _ai_off_allowed(req) -> bool:
-    """True when the AI step can be skipped: a proof gate is set, or every criterion is a code gate."""
-    if any([req.require_nft_proof, req.required_nft_issuer, req.required_domain, req.required_vc_issuer_did]):
+    """True when the AI step can be skipped: a proof gate is set, NFT delivery-versus-payment is on (the on-chain transfer
+    is the check), or every criterion is a code gate."""
+    if any([req.require_nft_proof, req.required_nft_issuer, req.required_domain, req.required_vc_issuer_did, getattr(req, "nft_dvp", False)]):
         return True
     crits = getattr(req, "criteria", None) or []
     return bool(crits) and all(isinstance(c, dict) and c.get("type") == "code" and c.get("gate") for c in crits)
@@ -12166,7 +12167,7 @@ async def _evaluate_work_inner(req: AuditRequest, request: Request, db: Session)
     has_code = any(c.get("type") == "code" for c in eval_criteria)
     has_proof = bool(proof_results)
     _explicit_non_code = _explicit_criteria and any(c.get("type") != "code" for c in eval_criteria)
-    deterministic = (has_code or has_proof) and not _explicit_non_code
+    deterministic = (has_code or has_proof or bool(vault.nft_dvp)) and not _explicit_non_code   # DvP: the NFT transfer itself is the check
     skip_ai = (not vault.require_ai_audit) and deterministic
     is_inconclusive = False
     evaluation_verdicts_json = None
@@ -12180,7 +12181,7 @@ async def _evaluate_work_inner(req: AuditRequest, request: Request, db: Session)
             "verdict":       "PASS",
             "score":         100,
             "summary":       ("All deterministic checks passed — AI audit not required. " + proof_summary).strip(),
-            "details":       proof_summary or "All code gates passed.",
+            "details":       proof_summary or ("NFT delivery-versus-payment: payment releases only after the buyer accepts the NFT on-chain." if (vault.nft_dvp and not _code_rows) else "All code gates passed."),
             "criteria_met":  _passed_names,
             "criteria_failed": [],
             "criteria_results": _resp_criteria,
@@ -12795,11 +12796,17 @@ async def purchase_extra_attempt(req: PurchaseAttemptRequest, db: Session = Depe
 # ---------------------------------------------------------------------------
 # 16c. NFT DELIVERY-VS-PAYMENT (DvP) — helpers + endpoints
 # ---------------------------------------------------------------------------
-async def verify_nft_sell_offer(nft_token_id: str, seller_address: str, buyer_address: str) -> dict:
+def _vault_xrpl_url(vault) -> str:
+    """The JSON-RPC URL for the vault's network. Same rule as the proof gates in evaluate_work; it does not need
+    XRPL_TESTNET_SEED (unlike _xrpl_url_for_network, which answers 503 without it)."""
+    return XRPL_TESTNET_URL if (getattr(vault, "network", None) or "mainnet") == "testnet" else XRPL_URL
+
+
+async def verify_nft_sell_offer(nft_token_id: str, seller_address: str, buyer_address: str, xrpl_url: str = None) -> dict:
     """Check that an NFTokenCreateOffer exists for this NFT, from seller, to buyer, at price 0."""
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            res = await client.post(XRPL_URL, json={
+            res = await client.post(xrpl_url or XRPL_URL, json={
                 "method": "nft_sell_offers",
                 "params": [{"nft_id": nft_token_id}]
             })
@@ -12835,11 +12842,11 @@ async def verify_nft_sell_offer(nft_token_id: str, seller_address: str, buyer_ad
     }
 
 
-async def check_nft_accepted(nft_token_id: str, buyer_address: str) -> bool:
+async def check_nft_accepted(nft_token_id: str, buyer_address: str, xrpl_url: str = None) -> bool:
     """Return True if the NFT is now owned by buyer_address."""
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            res = await client.post(XRPL_URL, json={
+            res = await client.post(xrpl_url or XRPL_URL, json={
                 "method": "account_nfts",
                 "params": [{"account": buyer_address, "limit": 400}]
             })
@@ -12949,7 +12956,7 @@ async def register_nft_dvp_offer(escrow_id: str, req: NftDvpOfferRequest, db: Se
     if not buyer_address:
         raise HTTPException(status_code=400, detail="Buyer address not set on this escrow.")
 
-    offer_check = await verify_nft_sell_offer(req.nft_token_id, vault.worker_address or "", buyer_address)
+    offer_check = await verify_nft_sell_offer(req.nft_token_id, vault.worker_address or "", buyer_address, xrpl_url=_vault_xrpl_url(vault))
     if not offer_check["verified"]:
         raise HTTPException(status_code=400, detail=offer_check["detail"])
 
@@ -13057,13 +13064,15 @@ async def get_batch_dvp_payload(escrow_id: str, db: Session = Depends(get_db)):
     return {
         "xls56":          True,
         "atomic":         True,
-        "batch_tx_json":  batch_dict,
+        "batch_tx_json":  batch_dict,          # xrpl-py model dict: Batch.from_dict(...)
+        "batch_tx_xrpl_json": batch_tx.to_xrpl(),   # XRPL JSON (TransactionType, RawTransactions...): xrpl.js, Xaman, Batch.from_xrpl(...)
         "fulfillment_note": (
             "The fulfillment is embedded in this payload. It is safe to share — "
             "EscrowFinish can only release funds to the pre-set Destination (seller). "
             "A third party submitting this tx cannot redirect funds."
         ),
         "instructions": (
+            "Use batch_tx_xrpl_json for xrpl.js or Xaman, or batch_tx_json with xrpl-py's Batch.from_dict. "
             "Autofill the outer Batch sequence and fee with your XRPL client, "
             "then sign with your buyer wallet and submit. "
             "Both inner transactions (NFT accept + escrow release) land atomically "
@@ -13084,8 +13093,15 @@ async def nft_dvp_status(escrow_id: str, db: Session = Depends(get_db)):
     if not vault:
         raise HTTPException(status_code=404, detail=f"Escrow '{escrow_id}' not found.")
 
-    if not vault.nft_dvp or not vault.nft_dvp_token_id:
+    if not vault.nft_dvp:
         return {"nft_dvp": False}
+    if not vault.nft_dvp_token_id:                       # DvP vault, no offer registered yet
+        return {
+            "nft_dvp": True,
+            "status":  vault.nft_dvp_status or ("pending_offer" if vault.status == "PASS_AWAITING_NFT" else "awaiting_pass"),
+            "message": ("Waiting for the seller to create the NFT sell offer and register it with POST /escrow/{id}/nft-offer."
+                        if vault.status == "PASS_AWAITING_NFT" else "The work has not passed yet."),
+        }
 
     if vault.nft_dvp_status == "accepted":
         return {"nft_dvp": True, "status": "accepted", "message": "NFT accepted. Escrow released."}
@@ -13096,7 +13112,7 @@ async def nft_dvp_status(escrow_id: str, db: Session = Depends(get_db)):
         return {"nft_dvp": True, "status": "expired", "message": "NFT offer expired. Seller must create a new offer."}
 
     if vault.buyer_address and vault.nft_dvp_token_id:
-        accepted = await check_nft_accepted(vault.nft_dvp_token_id, vault.buyer_address)
+        accepted = await check_nft_accepted(vault.nft_dvp_token_id, vault.buyer_address, xrpl_url=_vault_xrpl_url(vault))
         if accepted:
             vault.nft_dvp_status = "accepted"
             db.commit()
