@@ -1,3 +1,4 @@
+import re
 """
 tests/test_unified_pipeline.py — T1-T25 from v7.0.8 brief
 Tests domain normalisation (T23) and version consistency (T24) run standalone.
@@ -40,16 +41,16 @@ def test_t23_domain_normalisation():
 # ---------------------------------------------------------------------------
 
 def test_t24_version():
-    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.31."""
+    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.32."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     from referee import APP_VERSION
-    assert APP_VERSION == "7.0.31", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.31"
+    assert APP_VERSION == "7.0.32", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.32"
     server_json_path = os.path.join(repo_root, "server.json")
     if os.path.exists(server_json_path):
         with open(server_json_path) as f:
             sj = json.load(f)
-        assert sj["version"] == "7.0.31", f"server.json version={sj['version']!r}, expected 7.0.31"
+        assert sj["version"] == "7.0.32", f"server.json version={sj['version']!r}, expected 7.0.32"
 
 
 # ---------------------------------------------------------------------------
@@ -3046,6 +3047,7 @@ class _Ledger:
     envelopes: list = []
     offers: list = []
     account_nfts: list = []
+    balance, owner_count, not_activated = 100_000_000, 1, False        # drops, objects owned
 
     def __init__(self, *a, **k): pass
     async def __aenter__(self): return self
@@ -3062,9 +3064,25 @@ class _Ledger:
             res = {"offers": _Ledger.offers} if _Ledger.offers else {"status": "error", "error": "objectNotFound", "error_message": "The requested object was not found."}
         elif m == "account_nfts":
             res = {"account_nfts": _Ledger.account_nfts}
+        elif m == "account_info":
+            res = ({"status": "error", "error": "actNotFound"} if _Ledger.not_activated
+                   else {"account_data": {"Balance": str(_Ledger.balance), "OwnerCount": _Ledger.owner_count}})
+        elif m == "server_state":
+            res = {"state": {"validated_ledger": {"reserve_base": 1_000_000, "reserve_inc": 200_000}}}
         else:
             res = {}
         return _types.SimpleNamespace(json=lambda: {"result": res})
+
+
+_REAL_SHORTFALL, _REAL_FAILED_BATCH = R._buyer_reserve_shortfall, R._failed_batch_hash
+
+
+@pytest.fixture(autouse=True)
+def _no_live_reserve_or_batch_lookups(monkeypatch):
+    """Tests that do not exercise the buyer reserve pre-check or the failed-Batch check must not reach a real node."""
+    async def none(*a, **k): return None
+    monkeypatch.setattr(R, "_buyer_reserve_shortfall", none)
+    monkeypatch.setattr(R, "_failed_batch_hash", none)
 
 
 def _batch_envelopes(owner, seq, ledger=120205):
@@ -3189,3 +3207,120 @@ def test_t115_a_ledger_error_does_not_mark_an_offer_cancelled(env, monkeypatch):
     eid = _dvp_released_by_batch_vault(env)
     st = env.client.get(f"/escrow/{eid}/nft-status").json()
     assert st["status"] == "offer_created"
+
+
+# ---------------------------------------------------------------------------
+# v7.0.32 — buyer reserve pre-check, batch_inner_failed, auto-assigned mainnet IDs (T116-T120)
+# ---------------------------------------------------------------------------
+def _payload_ready_vault(env, network="mainnet"):
+    eid = _dvp_vault(env, network)
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        v.nft_dvp_offer_id, v.nft_dvp_token_id, v.nft_dvp_status = "AB" * 32, "0008" + "00" * 30, "offer_created"
+        v.escrow_sequence, v.escrow_owner = 118302, v.buyer_address
+        d.commit()
+    return eid
+
+
+def test_t116_payload_is_refused_with_a_clear_400_when_the_buyer_cannot_cover_the_nft_reserve(env, monkeypatch):
+    monkeypatch.setattr(R, "_buyer_reserve_shortfall", _REAL_SHORTFALL)
+    monkeypatch.setattr(R.httpx, "AsyncClient", _Ledger)
+    eid = _payload_ready_vault(env, "mainnet")
+    _Ledger.urls = []
+    _Ledger.not_activated, _Ledger.owner_count = False, 3
+    _Ledger.balance = 1_000_000 + 3 * 200_000 + 100_000          # 0.1 XRP free: below one owner reserve (0.2) plus the fee buffer
+    r = env.client.get(f"/escrow/{eid}/batch-dvp-payload")
+    assert r.status_code == 400, r.text
+    d = r.json()["detail"]
+    assert d["error"] == "buyer_reserve_too_low" and d["current_xrp"] == 0.1 and d["required_xrp"] > 0.2
+    assert "Top up and retry" in d["message"] and "0.1" in d["message"] and "\u2014" not in d["message"] and "\u2014" not in str(d)
+    assert (R.XRPL_URL, "account_info") in _Ledger.urls and (R.XRPL_URL, "server_state") in _Ledger.urls   # the vault's own network
+    _Ledger.balance += 1_000_000                                 # topped up: the unchanged payload is issued
+    ok = env.client.get(f"/escrow/{eid}/batch-dvp-payload")
+    assert ok.status_code == 200 and ok.json()["batch_tx_xrpl_json"]["Flags"] == 65536
+
+
+def test_t116_testnet_vault_checks_the_testnet_and_a_ledger_error_never_blocks(env, monkeypatch):
+    monkeypatch.setattr(R, "_buyer_reserve_shortfall", _REAL_SHORTFALL)
+    monkeypatch.setattr(R.httpx, "AsyncClient", _Ledger)
+    eid = _payload_ready_vault(env, "testnet")
+    _Ledger.urls, _Ledger.not_activated, _Ledger.owner_count, _Ledger.balance = [], False, 1, 50_000_000
+    assert env.client.get(f"/escrow/{eid}/batch-dvp-payload").status_code == 200
+    assert (R.XRPL_TESTNET_URL, "account_info") in _Ledger.urls
+    class Down(_Ledger):
+        async def post(self, url, json=None, **k): raise RuntimeError("node down")
+    monkeypatch.setattr(R.httpx, "AsyncClient", Down)
+    assert env.client.get(f"/escrow/{eid}/batch-dvp-payload").status_code == 200
+
+
+def test_t117_a_validated_batch_whose_inners_did_not_apply_is_reported_as_batch_inner_failed(env, monkeypatch):
+    monkeypatch.setattr(R, "_failed_batch_hash", _REAL_FAILED_BATCH)
+    monkeypatch.setattr(R.httpx, "AsyncClient", _Ledger)
+    eid = _dvp_released_by_batch_vault(env)
+    buyer, seller = vault(env, eid).buyer_address, vault(env, eid).worker_address
+    _Ledger.escrow_present, _Ledger.account_nfts = True, []                                          # nothing moved
+    _Ledger.offers = [{"destination": buyer, "amount": "0", "nft_offer_index": "AB" * 32, "owner": seller}]
+    _Ledger.envelopes = [_batch_envelopes(buyer, 118302)[0]]                                         # outer tesSUCCESS, no inner txs
+    st = env.client.get(f"/escrow/{eid}/nft-status").json()
+    assert st["status"] == "batch_inner_failed" and st["batch_tx_hash"] == "BA" * 32
+    assert "payment stays locked" in st["message"] and "Top up" in st["message"] and "\u2014" not in st["message"]
+    v = vault(env, eid)
+    assert v.status == "PASS_AWAITING_NFT" and v.nft_dvp_status == "batch_inner_failed" and v.release_tx_hash is None
+    assert env.client.get(f"/escrow/{eid}").json()["nft_dvp_status"] == "batch_inner_failed"
+    # top up and resubmit: the NFT lands in the buyer wallet and the normal release path runs
+    _Ledger.account_nfts = [{"NFTokenID": "0008" + "00" * 30}]
+    monkeypatch.setattr(R, "_auto_finish_after_nft_accepted", lambda eid: _async_value(None))
+    assert env.client.get(f"/escrow/{eid}/nft-status").json()["status"] == "accepted"
+
+
+def test_t117_no_batch_means_the_status_stays_offer_created(env, monkeypatch):
+    monkeypatch.setattr(R, "_failed_batch_hash", _REAL_FAILED_BATCH)
+    monkeypatch.setattr(R.httpx, "AsyncClient", _Ledger)
+    eid = _dvp_released_by_batch_vault(env)
+    buyer, seller = vault(env, eid).buyer_address, vault(env, eid).worker_address
+    _Ledger.escrow_present, _Ledger.account_nfts, _Ledger.envelopes = True, [], []
+    _Ledger.offers = [{"destination": buyer, "amount": "0", "nft_offer_index": "AB" * 32, "owner": seller}]
+    assert env.client.get(f"/escrow/{eid}/nft-status").json()["status"] == "offer_created"
+
+
+def test_t118_account_tx_listing_the_batch_after_its_inner_finish_still_records_batch_tx_hash(env, monkeypatch):
+    monkeypatch.setattr(R.httpx, "AsyncClient", _Ledger)
+    eid = _dvp_released_by_batch_vault(env)
+    _Ledger.envelopes = list(reversed(_batch_envelopes(vault(env, eid).buyer_address, 118302)))        # inner finish first, Batch after
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        asyncio.run(R._resolve_gone_escrow(v, v.buyer_address, 118302, d))
+    v = vault(env, eid)
+    assert v.status == "RELEASED" and v.release_tx_hash == "F1" * 32 and v.batch_tx_hash == "BA" * 32
+
+
+def _generate_body(**kw):
+    return {"buyer_name": "Alice", "buyer_address": _addr(), "worker_address": _addr(), "task_description": "Deliver the NFT to the buyer",
+            "amount_xrp": 1.0, "cancel_after_hrs": 72, "require_ai_audit": False, "nft_dvp": True, **kw}
+
+
+def test_t119_mainnet_generate_without_escrow_id_assigns_an_at_id_and_never_500s(env, monkeypatch):
+    async def paid(*a, **k): return {"paid": True, "method": "test"}
+    monkeypatch.setattr(R, "verify_fee_payment", paid)
+    monkeypatch.setattr(R.httpx, "AsyncClient", _Ledger)
+    r = env.client.post("/escrow/generate", json=_generate_body(network="mainnet"))
+    assert r.status_code == 200, r.text
+    eid = r.json()["escrow_id"]
+    assert re.fullmatch(r"AT-[0-9A-F]{4}-[0-9A-F]{4}", eid) and vault(env, eid).network == "mainnet"
+    r2 = env.client.post("/escrow/generate", json=_generate_body(network="mainnet", escrow_id="AT-DVP2-TEST"))
+    assert r2.status_code == 200 and r2.json()["escrow_id"] == "AT-DVP2-TEST"
+
+
+def test_t119_an_exhausted_id_space_is_a_clear_400_not_a_500(env, monkeypatch):
+    class Always:                       # every candidate looks taken
+        def __init__(self, *a): pass
+    real = R.uuid if hasattr(R, "uuid") else None
+    monkeypatch.setattr(R.EscrowVault, "escrow_id", R.EscrowVault.escrow_id)
+    import uuid as _u
+    monkeypatch.setattr(_u, "uuid4", lambda: _types.SimpleNamespace(hex="ab" * 16))
+    eid, _ = seed_vault(env, network="mainnet", source=None)
+    with env.SL() as d:
+        d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first().escrow_id = "AT-ABAB-ABAB"
+        d.commit()
+    r = env.client.post("/escrow/generate", json=_generate_body(network="mainnet"))
+    assert r.status_code == 400 and r.json()["detail"]["error"] == "escrow_id_unavailable"

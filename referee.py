@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.31"
+APP_VERSION = "7.0.32"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -9936,6 +9936,18 @@ def _ai_off_allowed(req) -> bool:
 
 @app.post("/escrow/generate", dependencies=[Depends(_probe_402_generate)])
 async def generate_escrow(req: EscrowSetupRequest, request: Request, db: Session = Depends(get_db), x_reviewer_token: Optional[str] = Header(None), payment_signature: Optional[str] = Header(None, alias="PAYMENT-SIGNATURE"), response: Response = None):
+    # Auto-assign an escrow_id when omitted: TN- on testnet, AT- on mainnet.
+    if not req.escrow_id:
+        import uuid as _uuid
+        _pfx = "TN" if (getattr(req, "network", "mainnet") or "mainnet") == "testnet" else "AT"
+        for _ in range(20):
+            _cand = f"{_pfx}-{_uuid.uuid4().hex[:4].upper()}-{_uuid.uuid4().hex[:4].upper()}"
+            if not db.query(EscrowVault).filter(EscrowVault.escrow_id == _cand).first():
+                req.escrow_id = _cand
+                break
+        if not req.escrow_id:
+            raise HTTPException(status_code=400, detail={"error": "escrow_id_unavailable", "message": "Could not assign an escrow_id. Retry, or supply your own escrow_id."})
+
     existing = db.query(EscrowVault).filter(EscrowVault.escrow_id == req.escrow_id).first()
     if existing:
         raise HTTPException(status_code=400, detail=f"Project ID '{req.escrow_id}' already exists.")
@@ -9994,13 +10006,6 @@ async def generate_escrow(req: EscrowSetupRequest, request: Request, db: Session
     if network == "testnet":
         if not XRPL_TESTNET_SEED:
             raise HTTPException(status_code=503, detail={"error": "testnet_unavailable", "reason": "XRPL_TESTNET_SEED not configured on this instance"})
-        # Auto-generate TN- prefixed escrow_id for testnet
-        if not req.escrow_id:
-            import uuid as _uuid
-            req.escrow_id = f"TN-{_uuid.uuid4().hex[:4].upper()}-{_uuid.uuid4().hex[:4].upper()}"
-            while db.query(EscrowVault).filter(EscrowVault.escrow_id == req.escrow_id).first():
-                req.escrow_id = f"TN-{_uuid.uuid4().hex[:4].upper()}-{_uuid.uuid4().hex[:4].upper()}"
-
     # Unactivated buyer check — reject before vault creation
     try:
         _buyer_xrpl_url = _xrpl_url_for_network(network) if network == "testnet" else XRPL_URL
@@ -13013,6 +13018,53 @@ async def register_nft_dvp_offer(escrow_id: str, req: NftDvpOfferRequest, db: Se
     }
 
 
+async def _buyer_reserve_shortfall(vault, fee_drops: int = 0):
+    """Buyer needs one free owner reserve (a new NFTokenPage) plus the Batch fee to receive the NFT.
+
+    Returns None when fine or when the ledger cannot be read (never blocks on a lookup error), else a dict with
+    required_xrp / current_xrp / reserve figures."""
+    xrpl_url = _vault_xrpl_url(vault)
+    try:
+        async with httpx.AsyncClient(timeout=15) as hc:
+            ai = (await hc.post(xrpl_url, json={"method": "account_info", "params": [{"account": vault.buyer_address, "ledger_index": "current"}]})).json().get("result", {})
+            ss = (await hc.post(xrpl_url, json={"method": "server_state", "params": [{}]})).json().get("result", {})
+        led = (ss.get("state") or {}).get("validated_ledger") or {}
+        base, inc = int(led.get("reserve_base")), int(led.get("reserve_inc"))
+        if ai.get("error") == "actNotFound":
+            balance, owners = 0, 0
+        else:
+            balance = int(ai["account_data"]["Balance"]); owners = int(ai["account_data"].get("OwnerCount", 0))
+    except Exception as e:
+        logger.warning(f"Buyer reserve check skipped for {vault.escrow_id}: {_client_safe_error(e)}")
+        return None
+    spendable = balance - base - owners * inc
+    required = inc + int(fee_drops or 0) * 2
+    if spendable >= required:
+        return None
+    return {"required_xrp": round(required / 1e6, 6), "current_xrp": round(max(spendable, 0) / 1e6, 6),
+            "owner_reserve_xrp": round(inc / 1e6, 6), "base_reserve_xrp": round(base / 1e6, 6), "owner_count": owners}
+
+
+async def _failed_batch_hash(vault):
+    """Hash of a validated Batch (outer tesSUCCESS) from the buyer that carries this vault's EscrowFinish while the
+    escrow still exists, meaning the inner transactions rolled back. None when there is none or on lookup errors."""
+    owner = vault.escrow_owner or vault.buyer_address
+    try:
+        async with httpx.AsyncClient(timeout=15) as hc:
+            r = await hc.post(_vault_xrpl_url(vault), json={"method": "account_tx", "params": [{"account": vault.buyer_address, "limit": 50, "ledger_index_min": -1}]})
+        for env in r.json().get("result", {}).get("transactions", []):
+            tx = env.get("tx_json") or env.get("tx") or env
+            if tx.get("TransactionType") != "Batch" or env.get("meta", {}).get("TransactionResult") != "tesSUCCESS":
+                continue
+            for raw in (tx.get("RawTransactions") or []):
+                inner = raw.get("RawTransaction", raw)
+                if inner.get("TransactionType") == "EscrowFinish" and inner.get("OfferSequence") == vault.escrow_sequence and inner.get("Owner") == owner:
+                    return env.get("hash") or tx.get("hash")
+    except Exception as e:
+        logger.warning(f"Failed-Batch check skipped for {vault.escrow_id}: {_client_safe_error(e)}")
+    return None
+
+
 @app.get("/escrow/{escrow_id}/batch-dvp-payload")
 async def get_batch_dvp_payload(escrow_id: str, db: Session = Depends(get_db)):
     """
@@ -13045,6 +13097,14 @@ async def get_batch_dvp_payload(escrow_id: str, db: Session = Depends(get_db)):
 
     escrow_owner  = vault.escrow_owner or vault.buyer_address
     finish_fee    = _calc_finish_fee(plaintext_fulfillment)
+    short = await _buyer_reserve_shortfall(vault, int(finish_fee))
+    if short:
+        raise HTTPException(status_code=400, detail={
+            "error": "buyer_reserve_too_low",
+            "message": (f"Buyer needs at least {short['required_xrp']} XRP free above reserve to receive the NFT "
+                        f"(currently {short['current_xrp']}). Top up and retry."),
+            **short,
+        })
     TF_INNER      = 0x80000000  # TF_INNER_BATCH_TXN flag required on all inner txs
 
     # Both inner txs use buyer_address as Account — EscrowFinish on a conditional
@@ -13145,7 +13205,7 @@ async def nft_dvp_status(escrow_id: str, db: Session = Depends(get_db)):
             asyncio.create_task(_auto_finish_after_nft_accepted(escrow_id))
             return {"nft_dvp": True, "status": "accepted", "message": "NFT accepted! Releasing payment to seller now."}
 
-    if vault.nft_dvp_status == "offer_created" and vault.worker_address and vault.buyer_address:
+    if vault.nft_dvp_status in ("offer_created", "batch_inner_failed") and vault.worker_address and vault.buyer_address:
         offer_check = await verify_nft_sell_offer(vault.nft_dvp_token_id, vault.worker_address, vault.buyer_address, xrpl_url=_vault_xrpl_url(vault))
         if not offer_check["verified"] and offer_check.get("not_found"):                                 # the ledger answered, and the offer is not there
             vault.nft_dvp_status = "offer_cancelled"
@@ -13156,6 +13216,20 @@ async def nft_dvp_status(escrow_id: str, db: Session = Depends(get_db)):
             "status":       "offer_cancelled",
             "nft_token_id": vault.nft_dvp_token_id,
             "message":      "The NFT sell offer is no longer on the ledger (cancelled or expired). Payment stays locked. The seller must create a new offer and register it with POST /escrow/{id}/nft-offer.",
+        }
+    failed_batch = await _failed_batch_hash(vault) if vault.buyer_address and vault.escrow_sequence else None
+    if failed_batch:
+        if vault.nft_dvp_status != "batch_inner_failed":
+            vault.nft_dvp_status = "batch_inner_failed"
+            db.commit()
+        return {
+            "nft_dvp":       True,
+            "status":        "batch_inner_failed",
+            "batch_tx_hash": failed_batch,
+            "nft_token_id":  vault.nft_dvp_token_id,
+            "message":       ("The Batch was validated but its inner transactions did not apply, so nothing moved and payment stays locked. "
+                              "The usual cause is that the buyer's free balance is below the owner reserve needed to hold the NFT. "
+                              "Top up the buyer wallet and resubmit: request GET /escrow/{id}/batch-dvp-payload again, or accept the offer directly."),
         }
     return {
         "nft_dvp":       True,
@@ -17319,8 +17393,9 @@ async def _resolve_gone_escrow(vault, owner: str, sequence: int, db):
                     ledger_date = tx_envelope.get("date") or tx.get("date")
                     ts = _ledger_time_to_utc(ledger_date) if ledger_date else datetime.now(timezone.utc)
                     if tx_type == "EscrowFinish" and meta_result == "tesSUCCESS":
-                        found = (tx_envelope, tx, ts)
-                        break
+                        if found is None:
+                            found = (tx_envelope, tx, ts)
+                        continue                       # keep going: the outer Batch may be listed after its inner finish
                     elif tx_type == "EscrowCancel" and meta_result == "tesSUCCESS":
                         prev = vault.status
                         vault.status = "CANCELLED"
@@ -17334,7 +17409,7 @@ async def _resolve_gone_escrow(vault, owner: str, sequence: int, db):
                         _asyncio.create_task(_fire_vault_webhook(_wh_payload, _wh_url))
                         return
             marker = data.get("marker")
-            if not marker:
+            if found is not None or not marker:
                 break
         if found is not None:
             tx_envelope, tx, ts = found
