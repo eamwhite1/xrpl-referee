@@ -6,6 +6,12 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.33] - 2026-11-30
+### Fixed
+- After a rolled-back Batch followed by a settling Batch, `batch_tx_hash` pointed at the earlier rolled-back Batch because the release scan kept the oldest Batch that carried the vault's EscrowFinish. It now picks the Batch that applied: the one named by the inner finish's `ParentBatchID`, else the Batch in the same ledger, else the newest. `release_tx_hash` stays the inner EscrowFinish (T120)
+
+---
+
 ## [7.0.32] - 2026-11-30
 ### Fixed
 - `POST /escrow/generate` returned a 500 on mainnet when `escrow_id` was omitted (a null id reached the insert). It now auto-assigns an `AT-XXXX-XXXX` id on mainnet, like the `TN-XXXX-XXXX` ids on testnet, and answers a clear 400 (`escrow_id_unavailable`) if an id cannot be generated. An explicit `escrow_id` works as before. The MCP `hire_and_pay` already sent a blank id; `create_escrow_vault` now takes an optional `escrow_id` and uses the id in the response (T119)
