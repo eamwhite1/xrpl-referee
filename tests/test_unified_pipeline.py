@@ -40,16 +40,16 @@ def test_t23_domain_normalisation():
 # ---------------------------------------------------------------------------
 
 def test_t24_version():
-    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.30."""
+    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.31."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     from referee import APP_VERSION
-    assert APP_VERSION == "7.0.30", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.30"
+    assert APP_VERSION == "7.0.31", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.31"
     server_json_path = os.path.join(repo_root, "server.json")
     if os.path.exists(server_json_path):
         with open(server_json_path) as f:
             sj = json.load(f)
-        assert sj["version"] == "7.0.30", f"server.json version={sj['version']!r}, expected 7.0.30"
+        assert sj["version"] == "7.0.31", f"server.json version={sj['version']!r}, expected 7.0.31"
 
 
 # ---------------------------------------------------------------------------
@@ -3034,3 +3034,158 @@ def test_t110_the_batch_payload_route_builds_the_batch_without_any_xrpl_call(env
     assert Batch.from_xrpl(xrpl_json).to_xrpl() == xrpl_json                                          # it round-trips through xrpl-py
     assert body["batch_tx_json"]["transaction_type"] == "Batch"                                       # the existing model-dict form is unchanged
     assert _XrplJsonRpc.calls == []
+
+
+# ---------------------------------------------------------------------------
+# v7.0.31 — Batch DvP: inner Sequence, release recognition, cancelled offers (T111-T115)
+# ---------------------------------------------------------------------------
+class _Ledger:
+    """XRPL JSON-RPC over a stand-in httpx client: per-test state decides what each method answers."""
+    urls: list = []
+    escrow_present = True
+    envelopes: list = []
+    offers: list = []
+    account_nfts: list = []
+
+    def __init__(self, *a, **k): pass
+    async def __aenter__(self): return self
+    async def __aexit__(self, *a): return False
+
+    async def post(self, url, json=None, **k):
+        m = json["method"]
+        _Ledger.urls.append((url, m))
+        if m == "ledger_entry":
+            res = {"node": {"Destination": "x"}} if _Ledger.escrow_present else {"status": "error", "error": "entryNotFound"}
+        elif m == "account_tx":
+            res = {"transactions": _Ledger.envelopes}
+        elif m == "nft_sell_offers":
+            res = {"offers": _Ledger.offers} if _Ledger.offers else {"status": "error", "error": "objectNotFound", "error_message": "The requested object was not found."}
+        elif m == "account_nfts":
+            res = {"account_nfts": _Ledger.account_nfts}
+        else:
+            res = {}
+        return _types.SimpleNamespace(json=lambda: {"result": res})
+
+
+def _batch_envelopes(owner, seq, ledger=120205):
+    finish = {"TransactionType": "EscrowFinish", "Account": owner, "Owner": owner, "OfferSequence": seq}
+    return [
+        {"hash": "BA" * 32, "ledger_index": ledger, "meta": {"TransactionResult": "tesSUCCESS"},
+         "tx_json": {"TransactionType": "Batch", "Account": owner, "RawTransactions": [
+             {"RawTransaction": {"TransactionType": "NFTokenAcceptOffer", "Account": owner}}, {"RawTransaction": finish}]}},
+        {"hash": "F1" * 32, "ledger_index": ledger, "meta": {"TransactionResult": "tesSUCCESS"}, "tx_json": finish},
+    ]
+
+
+def _dvp_released_by_batch_vault(env, network="testnet"):
+    eid = _dvp_vault(env, network)
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        v.escrow_owner, v.escrow_sequence = v.buyer_address, 118302
+        v.nft_dvp_token_id, v.nft_dvp_offer_id, v.nft_dvp_status = "0008" + "00" * 30, "AB" * 32, "offer_created"
+        d.commit()
+        owner = v.buyer_address
+    _Ledger.urls, _Ledger.escrow_present = [], False
+    _Ledger.envelopes = _batch_envelopes(owner, 118302)
+    return eid
+
+
+def test_t111_the_issued_batch_has_no_inner_sequence_so_xrpl_py_autofill_numbers_them(env):
+    eid = _dvp_vault(env, "testnet")
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        v.nft_dvp_offer_id, v.nft_dvp_token_id, v.nft_dvp_status = "AB" * 32, "0008" + "00" * 30, "offer_created"
+        v.escrow_sequence, v.escrow_owner = 118302, v.buyer_address
+        d.commit()
+    body = env.client.get(f"/escrow/{eid}/batch-dvp-payload").json()
+    for inner in body["batch_tx_xrpl_json"]["RawTransactions"]:
+        assert "Sequence" not in inner["RawTransaction"] and "TicketSequence" not in inner["RawTransaction"]
+    for inner in body["batch_tx_json"]["raw_transactions"]:
+        assert inner["raw_transaction"].get("sequence") is None and "ticket_sequence" not in inner["raw_transaction"]
+    assert body["batch_tx_xrpl_json"]["Flags"] == 65536                                              # TF_ALL_OR_NOTHING
+    text = body["instructions"]
+    assert "temSEQ_AND_TICKET" in text and "65536" in text and "outer + 1 and outer + 2" in text
+    # what a client's autofill does with it: the real xrpl-py routine fills outer + 1 and outer + 2
+    import asyncio as _aio
+    from xrpl.asyncio.transaction.main import _autofill_batch
+    batch = {**body["batch_tx_json"], "sequence": 118303}
+    inners = _aio.run(_autofill_batch(_types.SimpleNamespace(network_id=None), batch))
+    assert [i["sequence"] for i in inners] == [118304, 118305]
+    assert all(i["sequence"] != 0 for i in inners)
+
+
+def test_t112_a_batch_inner_escrowfinish_resolves_the_vault_to_released_on_the_testnet(env, monkeypatch):
+    monkeypatch.setattr(R.httpx, "AsyncClient", _Ledger)
+    eid = _dvp_released_by_batch_vault(env)
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        asyncio.run(R._resolve_gone_escrow(v, v.buyer_address, 118302, d))
+    v = vault(env, eid)
+    assert v.status == "RELEASED" and v.delivery_status == "RELEASED"
+    assert v.release_tx_hash == "F1" * 32 and v.batch_tx_hash == "BA" * 32                            # inner finish and the outer Batch
+    assert _Ledger.urls[0] == (R.XRPL_TESTNET_URL, "account_tx")                                      # the vault's network, not mainnet
+    info = env.client.get(f"/escrow/{eid}").json()
+    assert info["status"] == "RELEASED" and info["release_tx_hash"] == "F1" * 32 and info["batch_tx_hash"] == "BA" * 32
+
+
+def test_t112_release_failed_is_only_set_when_no_finish_is_found_anywhere(env, monkeypatch):
+    monkeypatch.setattr(R.httpx, "AsyncClient", _Ledger)
+    eid = _dvp_released_by_batch_vault(env)
+    _Ledger.envelopes = []
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        asyncio.run(R._resolve_gone_escrow(v, v.buyer_address, 118302, d))
+    assert vault(env, eid).status == "RELEASE_FAILED"
+    mainnet = _dvp_released_by_batch_vault(env, "mainnet")
+    _Ledger.urls = []
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == mainnet).first()
+        asyncio.run(R._resolve_gone_escrow(v, v.buyer_address, 118302, d))
+    assert _Ledger.urls[0] == (R.XRPL_URL, "account_tx")                                              # mainnet vaults still use mainnet
+
+
+def test_t113_after_an_nft_accept_a_gone_escrow_is_resolved_and_no_second_finish_is_sent(env, monkeypatch):
+    monkeypatch.setattr(R.httpx, "AsyncClient", _Ledger)
+    submitted = []
+
+    async def must_not_run(*a, **k):
+        submitted.append(1)
+    monkeypatch.setattr(R, "auto_finish_escrow", must_not_run)
+
+    async def no_sleep(*a, **k):
+        return None
+    monkeypatch.setattr(R.asyncio, "sleep", no_sleep)
+    eid = _dvp_released_by_batch_vault(env)
+    asyncio.run(R._auto_finish_after_nft_accepted(eid))
+    v = vault(env, eid)
+    assert submitted == [] and v.status == "RELEASED" and v.release_tx_hash == "F1" * 32 and v.batch_tx_hash == "BA" * 32
+    # the escrow still on the ledger: the normal release runs, once
+    eid2 = _dvp_released_by_batch_vault(env)
+    _Ledger.escrow_present = True
+    asyncio.run(R._auto_finish_after_nft_accepted(eid2))
+    assert submitted == [1]
+
+
+def test_t114_a_cancelled_offer_is_reported_and_a_new_offer_can_be_registered(env, monkeypatch):
+    monkeypatch.setattr(R.httpx, "AsyncClient", _Ledger)
+    eid = _dvp_released_by_batch_vault(env)
+    _Ledger.escrow_present, _Ledger.account_nfts, _Ledger.offers = True, [], []                       # the offer was cancelled
+    st = env.client.get(f"/escrow/{eid}/nft-status").json()
+    assert st["status"] == "offer_cancelled" and "stays locked" in st["message"] and "nft-offer" in st["message"]
+    assert (R.XRPL_TESTNET_URL, "nft_sell_offers") in _Ledger.urls
+    assert vault(env, eid).nft_dvp_status == "offer_cancelled" and vault(env, eid).status == "PASS_AWAITING_NFT"
+    buyer, seller = vault(env, eid).buyer_address, vault(env, eid).worker_address                     # the seller makes a new offer
+    _Ledger.offers = [{"destination": buyer, "amount": "0", "nft_offer_index": "CD" * 32, "owner": seller}]
+    r = env.client.post(f"/escrow/{eid}/nft-offer", json={"escrow_id": eid, "nft_token_id": "0008" + "00" * 30})
+    assert r.status_code == 200 and vault(env, eid).nft_dvp_status == "offer_created"
+    assert env.client.get(f"/escrow/{eid}/nft-status").json()["status"] == "offer_created"
+
+
+def test_t115_a_ledger_error_does_not_mark_an_offer_cancelled(env, monkeypatch):
+    class Down(_Ledger):
+        async def post(self, url, json=None, **k):
+            raise RuntimeError("node down")
+    monkeypatch.setattr(R.httpx, "AsyncClient", Down)
+    eid = _dvp_released_by_batch_vault(env)
+    st = env.client.get(f"/escrow/{eid}/nft-status").json()
+    assert st["status"] == "offer_created"

@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.30"
+APP_VERSION = "7.0.31"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -2569,6 +2569,7 @@ class EscrowVault(Base):
     # Release/cancel tx hashes — proof of payment
     updated_at        = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=True)
     release_tx_hash   = Column(String,              nullable=True)
+    batch_tx_hash     = Column(String,              nullable=True)   # outer Batch (XLS-56 DvP) when the release was an inner EscrowFinish
     released_at       = Column(DateTime(timezone=True), nullable=True)
     cancel_tx_hash    = Column(String,              nullable=True)
     cancelled_at      = Column(DateTime(timezone=True), nullable=True)
@@ -3726,6 +3727,7 @@ def run_migrations():
         "DELETE FROM free_audit_usage WHERE wallet_address = 'r4oLryibHQk6ajWWgxxuK3WegeJHUrwTqr'",
         # proof-of-payment tx hashes
         "ALTER TABLE escrow_vault ADD COLUMN IF NOT EXISTS release_tx_hash TEXT",
+        "ALTER TABLE escrow_vault ADD COLUMN IF NOT EXISTS batch_tx_hash VARCHAR",
         "ALTER TABLE escrow_vault ADD COLUMN IF NOT EXISTS released_at     TIMESTAMPTZ",
         "ALTER TABLE escrow_vault ADD COLUMN IF NOT EXISTS cancel_tx_hash  TEXT",
         "ALTER TABLE escrow_vault ADD COLUMN IF NOT EXISTS cancelled_at    TIMESTAMPTZ",
@@ -11688,6 +11690,7 @@ async def get_escrow_info(escrow_id: str, db: Session = Depends(get_db)):
         "nft_dvp_token_id":     vault.nft_dvp_token_id,
         # Proof-of-payment
         "release_tx_hash":  vault.release_tx_hash or vault.auto_finish_hash,
+        "batch_tx_hash":    vault.batch_tx_hash,
         "released_at":      vault.released_at.isoformat() if vault.released_at else None,
         "cancel_tx_hash":   vault.cancel_tx_hash,
         "cancelled_at":     vault.cancelled_at.isoformat() if vault.cancelled_at else None,
@@ -12816,11 +12819,13 @@ async def verify_nft_sell_offer(nft_token_id: str, seller_address: str, buyer_ad
 
     result = data.get("result", {})
     if result.get("status") == "error" or "error" in result:
-        return {"verified": False, "detail": f"XRPL error: {result.get('error_message', result.get('error', 'unknown'))}"}
+        # objectNotFound is how the ledger answers when the NFT has no sell offers at all (for example after a cancel)
+        return {"verified": False, "not_found": result.get("error") == "objectNotFound",
+                "detail": f"XRPL error: {result.get('error_message', result.get('error', 'unknown'))}"}
 
     offers = result.get("offers", [])
     if not offers:
-        return {"verified": False, "detail": f"No sell offers found for NFT {nft_token_id}."}
+        return {"verified": False, "not_found": True, "detail": f"No sell offers found for NFT {nft_token_id}."}
 
     for offer in offers:
         dest   = offer.get("destination", "")
@@ -12835,6 +12840,7 @@ async def verify_nft_sell_offer(nft_token_id: str, seller_address: str, buyer_ad
 
     return {
         "verified": False,
+        "not_found": True,
         "detail": (
             f"No valid offer found for NFT {nft_token_id} to buyer {buyer_address} at price 0. "
             f"Found {len(offers)} offer(s) but none matched."
@@ -12892,6 +12898,19 @@ async def _send_nft_accept_email(buyer_email: str, buyer_name: str, escrow_id: s
         logger.warning(f"NFT accept email failed: {e}")
 
 
+async def _escrow_object_gone(vault, owner: str, sequence: int) -> bool:
+    """True only when the vault's network confirms the escrow object no longer exists (entryNotFound). Any other answer or
+    error is False, so the normal finish is attempted."""
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            res = await client.post(_vault_xrpl_url(vault), json={"method": "ledger_entry", "params": [
+                {"escrow": {"owner": owner, "seq": int(sequence)}, "ledger_index": "validated"}]})
+            return (res.json().get("result", {}) or {}).get("error") == "entryNotFound"
+    except Exception as e:
+        logger.warning(f"escrow existence check failed for {vault.escrow_id}: {e}")
+        return False
+
+
 async def _auto_finish_after_nft_accepted(escrow_id: str):
     """Fire EscrowFinish after NFT acceptance confirmed."""
     await asyncio.sleep(3)
@@ -12902,6 +12921,11 @@ async def _auto_finish_after_nft_accepted(escrow_id: str):
         escrow_owner = vault.escrow_owner or vault.buyer_address
         if not escrow_owner or not vault.escrow_sequence or not vault.worker_address or not referee_wallet:
             logger.error(f"❌ NFT DvP auto-finish skipped for {escrow_id}: missing fields")
+            return
+        # An XLS-56 Batch releases the escrow in the same ledger as the NFT accept: if the escrow object is already gone,
+        # find the finish (and the Batch) on the vault's network instead of submitting a second EscrowFinish.
+        if await _escrow_object_gone(vault, escrow_owner, vault.escrow_sequence):
+            await _resolve_gone_escrow(vault, escrow_owner, vault.escrow_sequence, db)
             return
         try:
             plaintext_fulfillment = decrypt_fulfillment(vault.fulfillment)
@@ -13033,7 +13057,8 @@ async def get_batch_dvp_payload(escrow_id: str, db: Session = Depends(get_db)):
         fee                = "0",   # inner txs carry Fee=0; outer Batch pays all fees
         signing_pub_key    = "",
         flags              = TF_INNER,
-        sequence           = 0,
+        # No Sequence: rippled rejects Sequence 0 without a ticket (temSEQ_AND_TICKET). xrpl-py's autofill assigns the
+        # inner Sequence values (outer + 1, outer + 2) only when they are omitted.
     )
 
     finish_inner = EscrowFinish(
@@ -13045,7 +13070,6 @@ async def get_batch_dvp_payload(escrow_id: str, db: Session = Depends(get_db)):
         fee            = "0",
         signing_pub_key = "",
         flags          = TF_INNER,
-        sequence       = 0,
     )
 
     # Outer Batch — TF_ALL_OR_NOTHING: both succeed or both revert
@@ -13073,8 +13097,10 @@ async def get_batch_dvp_payload(escrow_id: str, db: Session = Depends(get_db)):
         ),
         "instructions": (
             "Use batch_tx_xrpl_json for xrpl.js or Xaman, or batch_tx_json with xrpl-py's Batch.from_dict. "
-            "Autofill the outer Batch sequence and fee with your XRPL client, "
-            "then sign with your buyer wallet and submit. "
+            "Autofill the whole Batch with your XRPL client: it sets the outer Sequence, Fee and LastLedgerSequence and, "
+            "because the inner transactions carry no Sequence, their Sequence values too (outer + 1 and outer + 2, same account). "
+            "Do not set an inner Sequence to 0 (rippled answers temSEQ_AND_TICKET). "
+            "TF_ALL_OR_NOTHING is already set (flags 65536). Then sign with your buyer wallet and submit. "
             "Both inner transactions (NFT accept + escrow release) land atomically "
             "in a single ledger close. If either fails, both revert."
         ),
@@ -13119,6 +13145,18 @@ async def nft_dvp_status(escrow_id: str, db: Session = Depends(get_db)):
             asyncio.create_task(_auto_finish_after_nft_accepted(escrow_id))
             return {"nft_dvp": True, "status": "accepted", "message": "NFT accepted! Releasing payment to seller now."}
 
+    if vault.nft_dvp_status == "offer_created" and vault.worker_address and vault.buyer_address:
+        offer_check = await verify_nft_sell_offer(vault.nft_dvp_token_id, vault.worker_address, vault.buyer_address, xrpl_url=_vault_xrpl_url(vault))
+        if not offer_check["verified"] and offer_check.get("not_found"):                                 # the ledger answered, and the offer is not there
+            vault.nft_dvp_status = "offer_cancelled"
+            db.commit()
+    if vault.nft_dvp_status == "offer_cancelled":
+        return {
+            "nft_dvp":      True,
+            "status":       "offer_cancelled",
+            "nft_token_id": vault.nft_dvp_token_id,
+            "message":      "The NFT sell offer is no longer on the ledger (cancelled or expired). Payment stays locked. The seller must create a new offer and register it with POST /escrow/{id}/nft-offer.",
+        }
     return {
         "nft_dvp":       True,
         "status":        vault.nft_dvp_status or "offer_created",
@@ -17254,45 +17292,35 @@ async def _backfill_escrow_hashes(db):
 
 
 async def _resolve_gone_escrow(vault, owner: str, sequence: int, db):
-    """Escrow object is gone on-chain. Scan account_tx to find final status."""
+    """Escrow object is gone on-chain. Scan account_tx (on the vault's network) to find how it ended.
+
+    An EscrowFinish that was an inner transaction of a validated XLS-56 Batch counts as the release: the Batch hash is
+    stored as batch_tx_hash and the inner EscrowFinish hash as release_tx_hash."""
+    xrpl_url = _vault_xrpl_url(vault)
     try:
         marker = None
-        while True:
+        batches = []
+        found = None                       # (envelope, tx)
+        while found is None:
             params = {"account": owner, "limit": 200, "ledger_index_min": -1}
             if marker:
                 params["marker"] = marker
             async with httpx.AsyncClient(timeout=15) as hc:
-                r = await hc.post(XRPL_URL, json={"method": "account_tx", "params": [params]})
+                r = await hc.post(xrpl_url, json={"method": "account_tx", "params": [params]})
             data = r.json().get("result", {})
             for tx_envelope in data.get("transactions", []):
                 tx = tx_envelope.get("tx_json") or tx_envelope.get("tx") or tx_envelope
+                meta_result = tx_envelope.get("meta", {}).get("TransactionResult", "")
+                if tx.get("TransactionType") == "Batch" and meta_result == "tesSUCCESS":
+                    batches.append((tx_envelope, tx))
+                    continue
                 if tx.get("OfferSequence") == sequence and tx.get("Owner") == owner:
                     tx_type = tx.get("TransactionType")
-                    meta_result = tx_envelope.get("meta", {}).get("TransactionResult", "")
                     ledger_date = tx_envelope.get("date") or tx.get("date")
                     ts = _ledger_time_to_utc(ledger_date) if ledger_date else datetime.now(timezone.utc)
                     if tx_type == "EscrowFinish" and meta_result == "tesSUCCESS":
-                        prev = vault.status
-                        vault.status = "RELEASED"
-                        vault.delivery_status = "RELEASED"
-                        vault.release_tx_hash = tx_envelope.get("hash") or tx.get("hash")
-                        vault.released_at     = ts
-                        _wh_payload, _wh_url = _build_webhook_payload(vault, prev, vault.release_tx_hash)
-                        _rating_vault = vault
-                        db.commit()
-                        logger.info(f"Resolved {vault.escrow_id} → RELEASED (EscrowFinish found)")
-                        import asyncio as _asyncio
-                        _asyncio.create_task(_fire_vault_webhook(_wh_payload, _wh_url))
-                        _rating_snapshot2 = {
-                            "escrow_id": _rating_vault.escrow_id,
-                            "project_label": _rating_vault.project_label,
-                            "buyer_email": getattr(_rating_vault, "buyer_email", None),
-                            "buyer_address": _rating_vault.buyer_address,
-                            "worker_email": getattr(_rating_vault, "worker_email", None),
-                            "worker_address": _rating_vault.worker_address,
-                        }
-                        _asyncio.create_task(_asyncio.to_thread(_send_release_rating_emails, _rating_snapshot2))
-                        return
+                        found = (tx_envelope, tx, ts)
+                        break
                     elif tx_type == "EscrowCancel" and meta_result == "tesSUCCESS":
                         prev = vault.status
                         vault.status = "CANCELLED"
@@ -17308,6 +17336,42 @@ async def _resolve_gone_escrow(vault, owner: str, sequence: int, db):
             marker = data.get("marker")
             if not marker:
                 break
+        if found is not None:
+            tx_envelope, tx, ts = found
+            finish_hash = tx_envelope.get("hash") or tx.get("hash")
+            batch_hash = None
+            ledger = tx_envelope.get("ledger_index") or tx_envelope.get("inLedger")
+            for b_env, b_tx in batches:                       # the Batch in the same ledger that carries this inner finish
+                if ledger is not None and (b_env.get("ledger_index") or b_env.get("inLedger")) != ledger:
+                    continue
+                for raw in (b_tx.get("RawTransactions") or []):
+                    inner = raw.get("RawTransaction", raw)
+                    if inner.get("TransactionType") == "EscrowFinish" and inner.get("OfferSequence") == sequence and inner.get("Owner") == owner:
+                        batch_hash = b_env.get("hash") or b_tx.get("hash")
+            prev = vault.status
+            vault.status = "RELEASED"
+            vault.delivery_status = "RELEASED"
+            vault.release_tx_hash = finish_hash or batch_hash
+            if batch_hash:
+                vault.batch_tx_hash = batch_hash
+            vault.released_at     = ts
+            vault.auto_finish_error = None
+            _wh_payload, _wh_url = _build_webhook_payload(vault, prev, vault.release_tx_hash)
+            _rating_vault = vault
+            db.commit()
+            logger.info(f"Resolved {vault.escrow_id} → RELEASED (EscrowFinish found{', inside a Batch' if batch_hash else ''})")
+            import asyncio as _asyncio
+            _asyncio.create_task(_fire_vault_webhook(_wh_payload, _wh_url))
+            _rating_snapshot2 = {
+                "escrow_id": _rating_vault.escrow_id,
+                "project_label": _rating_vault.project_label,
+                "buyer_email": getattr(_rating_vault, "buyer_email", None),
+                "buyer_address": _rating_vault.buyer_address,
+                "worker_email": getattr(_rating_vault, "worker_email", None),
+                "worker_address": _rating_vault.worker_address,
+            }
+            _asyncio.create_task(_asyncio.to_thread(_send_release_rating_emails, _rating_snapshot2))
+            return
         prev = vault.status
         vault.status = "RELEASE_FAILED"
         _wh_payload, _wh_url = _build_webhook_payload(vault, prev)

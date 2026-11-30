@@ -6,6 +6,13 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.31] - 2026-11-30
+### Fixed
+- The Batch DvP payload no longer issues `Sequence: 0` on the two inner transactions (rippled rejects it as `temSEQ_AND_TICKET`). The inner `Sequence` is omitted so xrpl-py's autofill numbers them (outer + 1 and outer + 2), and the instructions now say so and mention `TF_ALL_OR_NOTHING` (65536) (T111)
+- After an XLS-56 Batch the vault was marked `RELEASE_FAILED`: the post-accept check looked for the release on mainnet and then tried a second EscrowFinish. It now checks the vault's own network, treats an EscrowFinish inside a validated Batch as the release (`release_tx_hash` is the inner finish, `batch_tx_hash` the outer Batch, also returned by `GET /escrow/{id}`), and does not submit a second finish when the escrow object is already gone. `RELEASE_FAILED` is only set when no finish or cancel is found (T112, T113)
+- `GET /escrow/{id}/nft-status` reports `offer_cancelled` when the registered sell offer is no longer on the ledger (payment stays locked, the seller can register a new offer); a ledger error does not change the status (T114, T115)
+- Testnet Batch DvP with the issued payload unchanged is still to be retested end to end.
+
 ## [7.0.30] - 2026-11-30
 ### Fixed
 - NFT delivery-versus-payment on the Testnet: `POST /escrow/{id}/nft-offer` and `GET /escrow/{id}/nft-status` looked the offer and the buyer's NFTs up on mainnet, so a valid testnet offer answered `objectNotFound`. They now use the vault's network (testnet RPC for testnet vaults, with no need for `XRPL_TESTNET_SEED`; mainnet unchanged) (T106)
