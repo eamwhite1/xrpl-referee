@@ -6,6 +6,15 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.32] - 2026-11-30
+### Fixed
+- `POST /escrow/generate` returned a 500 on mainnet when `escrow_id` was omitted (a null id reached the insert). It now auto-assigns an `AT-XXXX-XXXX` id on mainnet, like the `TN-XXXX-XXXX` ids on testnet, and answers a clear 400 (`escrow_id_unavailable`) if an id cannot be generated. An explicit `escrow_id` works as before. The MCP `hire_and_pay` already sent a blank id; `create_escrow_vault` now takes an optional `escrow_id` and uses the id in the response (T119)
+- `GET /escrow/{id}/batch-dvp-payload` (and the MCP `get_batch_dvp_payload`) now checks the buyer's account on the vault's own network first. The buyer needs one free owner reserve (a new NFTokenPage) plus the Batch fee above reserve; if not, it returns a 400 `buyer_reserve_too_low` with `required_xrp`, `current_xrp` and the reserve figures: "Buyer needs at least X XRP free above reserve to receive the NFT (currently Y). Top up and retry." A ledger lookup error never blocks the payload. The payload structure is unchanged (T116)
+- A validated Batch whose inner transactions did not apply (for example a buyer below reserve) is now reported by `GET /escrow/{id}/nft-status` and `GET /escrow/{id}` (`nft_dvp_status`) as `batch_inner_failed`, with the Batch hash and a message that payment stays locked; the buyer can top up and resubmit the Batch or accept the offer directly (T117)
+- `batch_tx_hash` stayed empty after a successful testnet Batch: the account history scan stopped at the inner EscrowFinish before it reached the outer Batch listed after it. The scan now finishes the page, so both hashes are stored (T118)
+
+---
+
 ## [7.0.31] - 2026-11-30
 ### Fixed
 - The Batch DvP payload no longer issues `Sequence: 0` on the two inner transactions (rippled rejects it as `temSEQ_AND_TICKET`). The inner `Sequence` is omitted so xrpl-py's autofill numbers them (outer + 1 and outer + 2), and the instructions now say so and mention `TF_ALL_OR_NOTHING` (65536) (T111)

@@ -265,10 +265,6 @@ async def audit_task(
     openWorldHint=True,
 ))
 async def create_escrow_vault(
-    escrow_id: Annotated[str, Field(
-        title="Escrow ID",
-        description="Unique receipt code for this vault, e.g. AT-7X9K-2MQ4. Used to reference the vault in subsequent calls.",
-    )],
     task_description: Annotated[str, Field(
         title="Task Description",
         description="Detailed specification the worker must fulfil to be paid. Be precise — the AI referee evaluates against this.",
@@ -412,6 +408,10 @@ async def create_escrow_vault(
         description="'mainnet' (default) or 'testnet'. On testnet no fees are charged, vault IDs are prefixed TN-, and explorer links point to testnet.xrpl.org.",
         enum=["mainnet", "testnet"],
     )] = "mainnet",
+    escrow_id: Annotated[str, Field(
+        title="Escrow ID",
+        description="Optional unique receipt code, e.g. AT-7X9K-2MQ4. Leave blank to auto-generate (AT- on mainnet, TN- on testnet). Use the escrow_id in the response.",
+    )] = "",
 ) -> dict:
     """
     Create an XRPL escrow vault. Funds release automatically to the worker when
@@ -448,7 +448,6 @@ async def create_escrow_vault(
         worker_url (share with worker), worker_instructions (how to submit).
     """
     body = {
-        "escrow_id":        escrow_id,
         "project_label":    project_label,
         "buyer_name":       buyer_name,
         "buyer_address":    buyer_address,
@@ -463,6 +462,8 @@ async def create_escrow_vault(
         "deliverable_type": deliverable_type,
         "release_mode":     release_mode,
     }
+    if escrow_id:
+        body["escrow_id"] = escrow_id
     if external_ref:
         body["external_ref"] = external_ref
     if external_url:
