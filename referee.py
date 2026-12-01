@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.32"
+APP_VERSION = "7.0.33"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -17416,13 +17416,25 @@ async def _resolve_gone_escrow(vault, owner: str, sequence: int, db):
             finish_hash = tx_envelope.get("hash") or tx.get("hash")
             batch_hash = None
             ledger = tx_envelope.get("ledger_index") or tx_envelope.get("inLedger")
-            for b_env, b_tx in batches:                       # the Batch in the same ledger that carries this inner finish
-                if ledger is not None and (b_env.get("ledger_index") or b_env.get("inLedger")) != ledger:
-                    continue
+            parent = tx.get("ParentBatchID") or tx_envelope.get("ParentBatchID")
+            candidates = []                                   # validated Batches carrying this EscrowFinish, newest first
+            for b_env, b_tx in batches:
                 for raw in (b_tx.get("RawTransactions") or []):
                     inner = raw.get("RawTransaction", raw)
                     if inner.get("TransactionType") == "EscrowFinish" and inner.get("OfferSequence") == sequence and inner.get("Owner") == owner:
-                        batch_hash = b_env.get("hash") or b_tx.get("hash")
+                        candidates.append(b_env)
+                        break
+            # An earlier Batch whose inner transactions rolled back also carries this finish: pick the one that applied.
+            # 1) the finish names its parent Batch, 2) the Batch in the same ledger, 3) the newest one.
+            def _bh(e): return e.get("hash") or (e.get("tx_json") or e.get("tx") or {}).get("hash")
+            def _bl(e): return e.get("ledger_index") or e.get("inLedger")
+            pick = next((e for e in candidates if parent and _bh(e) == parent), None)
+            if pick is None and ledger is not None:
+                pick = next((e for e in candidates if _bl(e) == ledger), None)
+            if pick is None and ledger is None and candidates:
+                pick = candidates[0]
+            if pick is not None:
+                batch_hash = _bh(pick)
             prev = vault.status
             vault.status = "RELEASED"
             vault.delivery_status = "RELEASED"

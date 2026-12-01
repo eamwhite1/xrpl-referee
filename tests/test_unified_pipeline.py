@@ -41,16 +41,16 @@ def test_t23_domain_normalisation():
 # ---------------------------------------------------------------------------
 
 def test_t24_version():
-    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.32."""
+    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.33."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     from referee import APP_VERSION
-    assert APP_VERSION == "7.0.32", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.32"
+    assert APP_VERSION == "7.0.33", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.33"
     server_json_path = os.path.join(repo_root, "server.json")
     if os.path.exists(server_json_path):
         with open(server_json_path) as f:
             sj = json.load(f)
-        assert sj["version"] == "7.0.32", f"server.json version={sj['version']!r}, expected 7.0.32"
+        assert sj["version"] == "7.0.33", f"server.json version={sj['version']!r}, expected 7.0.33"
 
 
 # ---------------------------------------------------------------------------
@@ -3210,7 +3210,7 @@ def test_t115_a_ledger_error_does_not_mark_an_offer_cancelled(env, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# v7.0.32 — buyer reserve pre-check, batch_inner_failed, auto-assigned mainnet IDs (T116-T120)
+# v7.0.33 — buyer reserve pre-check, batch_inner_failed, auto-assigned mainnet IDs (T116-T120)
 # ---------------------------------------------------------------------------
 def _payload_ready_vault(env, network="mainnet"):
     eid = _dvp_vault(env, network)
@@ -3324,3 +3324,29 @@ def test_t119_an_exhausted_id_space_is_a_clear_400_not_a_500(env, monkeypatch):
         d.commit()
     r = env.client.post("/escrow/generate", json=_generate_body(network="mainnet"))
     assert r.status_code == 400 and r.json()["detail"]["error"] == "escrow_id_unavailable"
+
+
+def test_t120_batch_tx_hash_is_the_settling_batch_not_an_earlier_rolled_back_one(env, monkeypatch):
+    monkeypatch.setattr(R.httpx, "AsyncClient", _Ledger)
+    eid = _dvp_released_by_batch_vault(env)
+    owner = vault(env, eid).buyer_address
+    base = _batch_envelopes(owner, 118302, ledger=124757)                       # [Batch, inner finish]
+    settling = {**base[0], "hash": "5E" * 32, "ledger_index": 124757}
+    rolled_back = {**base[0], "hash": "A1" * 32, "ledger_index": 124700}         # older, outer tesSUCCESS, inners rolled back
+    inner = {k: v for k, v in base[1].items() if k != "ledger_index"}             # inner txs may carry no ledger_index
+    _Ledger.envelopes = [inner, settling, rolled_back]                           # newest first
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        asyncio.run(R._resolve_gone_escrow(v, v.buyer_address, 118302, d))
+    v = vault(env, eid)
+    assert v.status == "RELEASED" and v.release_tx_hash == "F1" * 32 and v.batch_tx_hash == "5E" * 32
+    # with a ledger on the inner finish the same-ledger Batch wins; a ParentBatchID, when present, wins over both
+    eid2 = _dvp_released_by_batch_vault(env)
+    owner2 = vault(env, eid2).buyer_address
+    base2 = _batch_envelopes(owner2, 118302, ledger=124757)
+    inner2 = {**base2[1], "tx_json": {**base2[1]["tx_json"], "ParentBatchID": "A1" * 32}}
+    _Ledger.envelopes = [inner2, {**base2[0], "hash": "5E" * 32, "ledger_index": 124757}, {**base2[0], "hash": "A1" * 32, "ledger_index": 124757}]
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid2).first()
+        asyncio.run(R._resolve_gone_escrow(v, v.buyer_address, 118302, d))
+    assert vault(env, eid2).batch_tx_hash == "A1" * 32
