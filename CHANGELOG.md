@@ -6,6 +6,14 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.34] - 2026-12-01
+### Fixed
+- Batch DvP copy in the MCP `get_batch_dvp_payload` description and the capability listings now says Batch DvP is live on XRPL mainnet (vault AT-DVP2-1130 settled through Batch 267A1A81BBF094A4B529510D19197AEDCF0DD09C5B292241D6EF5F4DEEC88E0D) and testnet is free for a rehearsal
+- Vaults released before 7.0.33 could show no `batch_tx_hash` (mainnet AT-DVP2-1130) or the hash of an earlier rolled-back Batch (testnet TN-27E0-D1A5). `GET /escrow/{id}` for a released DvP vault now re-derives it from the buyer's account history (the Batch that applied), once per process per vault, and leaves the stored values alone on any ledger error (T121)
+- The `POST /audit` 402 now lists RLUSD (XRPL, tx-hash flow) next to XRP and USDC, matching `/fees` and what `fee_hash` verification already accepts. The presigned PAYMENT-SIGNATURE flow stays XRP only (T122)
+
+---
+
 ## [7.0.33] - 2026-11-30
 ### Fixed
 - After a rolled-back Batch followed by a settling Batch, `batch_tx_hash` pointed at the earlier rolled-back Batch because the release scan kept the oldest Batch that carried the vault's EscrowFinish. It now picks the Batch that applied: the one named by the inner finish's `ParentBatchID`, else the Batch in the same ledger, else the newest. `release_tx_hash` stays the inner EscrowFinish (T120)

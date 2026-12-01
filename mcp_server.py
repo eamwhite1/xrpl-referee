@@ -3856,7 +3856,7 @@ async def get_batch_dvp_payload(
     escrow_id: Annotated[str, Field(description="The escrow vault ID for an NFT DvP job in PASS_AWAITING_NFT state.")],
 ) -> dict:
     """
-    XLS-56 Atomic NFT DvP — XLS-56 Batch is enabled on mainnet; AgentTrust's Batch DvP flow is new — try it on testnet first.
+    XLS-56 Atomic NFT DvP: Batch DvP is live on XRPL mainnet. Testnet is free for a rehearsal.
 
     Returns a pre-built Batch transaction (TF_ALL_OR_NOTHING) the buyer signs once
     to atomically accept the seller's NFT transfer and release the escrow payment in a

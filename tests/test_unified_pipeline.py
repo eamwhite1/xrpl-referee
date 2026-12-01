@@ -41,16 +41,16 @@ def test_t23_domain_normalisation():
 # ---------------------------------------------------------------------------
 
 def test_t24_version():
-    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.33."""
+    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.34."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     from referee import APP_VERSION
-    assert APP_VERSION == "7.0.33", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.33"
+    assert APP_VERSION == "7.0.34", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.34"
     server_json_path = os.path.join(repo_root, "server.json")
     if os.path.exists(server_json_path):
         with open(server_json_path) as f:
             sj = json.load(f)
-        assert sj["version"] == "7.0.33", f"server.json version={sj['version']!r}, expected 7.0.33"
+        assert sj["version"] == "7.0.34", f"server.json version={sj['version']!r}, expected 7.0.34"
 
 
 # ---------------------------------------------------------------------------
@@ -3210,7 +3210,7 @@ def test_t115_a_ledger_error_does_not_mark_an_offer_cancelled(env, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# v7.0.33 — buyer reserve pre-check, batch_inner_failed, auto-assigned mainnet IDs (T116-T120)
+# v7.0.34 — buyer reserve pre-check, batch_inner_failed, auto-assigned mainnet IDs (T116-T120)
 # ---------------------------------------------------------------------------
 def _payload_ready_vault(env, network="mainnet"):
     eid = _dvp_vault(env, network)
@@ -3350,3 +3350,53 @@ def test_t120_batch_tx_hash_is_the_settling_batch_not_an_earlier_rolled_back_one
         v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid2).first()
         asyncio.run(R._resolve_gone_escrow(v, v.buyer_address, 118302, d))
     assert vault(env, eid2).batch_tx_hash == "A1" * 32
+
+
+def test_t121_a_released_dvp_vault_with_a_missing_or_rolled_back_batch_hash_is_repaired_on_read(env, monkeypatch):
+    monkeypatch.setattr(R.httpx, "AsyncClient", _Ledger)
+    R._batch_hash_checked.clear()
+    eid = _dvp_released_by_batch_vault(env)
+    owner = vault(env, eid).buyer_address
+    base = _batch_envelopes(owner, 118302, ledger=124757)
+    rolled_back = {**base[0], "hash": "A1" * 32, "ledger_index": 124700}
+    settling = {**base[0], "hash": "5E" * 32, "ledger_index": 124757}
+    _Ledger.envelopes = [base[1], settling, rolled_back]
+    with env.SL() as d:                                              # as recorded by 7.0.32: RELEASED, hash of the rolled-back Batch
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        v.status, v.release_tx_hash, v.batch_tx_hash = "RELEASED", "F1" * 32, "A1" * 32
+        d.commit()
+    info = env.client.get(f"/escrow/{eid}").json()
+    assert info["batch_tx_hash"] == "5E" * 32 and info["release_tx_hash"] == "F1" * 32
+    eid2 = _dvp_released_by_batch_vault(env)                         # a mainnet-style vault with no Batch hash at all
+    owner2 = vault(env, eid2).buyer_address
+    base2 = _batch_envelopes(owner2, 118302, ledger=124757)
+    _Ledger.envelopes = [base2[1], {**base2[0], "hash": "67" * 32, "ledger_index": 124757}]
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid2).first()
+        v.status, v.release_tx_hash, v.batch_tx_hash = "RELEASED", "F1" * 32, None
+        d.commit()
+    assert env.client.get(f"/escrow/{eid2}").json()["batch_tx_hash"] == "67" * 32
+
+
+def test_t121_a_ledger_error_leaves_the_stored_hashes_alone(env, monkeypatch):
+    class Down(_Ledger):
+        async def post(self, url, json=None, **k): raise RuntimeError("node down")
+    monkeypatch.setattr(R.httpx, "AsyncClient", Down)
+    R._batch_hash_checked.clear()
+    eid = _dvp_released_by_batch_vault(env)
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        v.status, v.release_tx_hash, v.batch_tx_hash = "RELEASED", "F1" * 32, "A1" * 32
+        d.commit()
+    assert env.client.get(f"/escrow/{eid}").json()["batch_tx_hash"] == "A1" * 32
+
+
+def test_t122_the_audit_402_lists_the_same_fee_assets_as_fees(env):
+    import base64 as _b64
+    r = env.client.post("/audit", json={})
+    assert r.status_code == 402
+    assets = {a["asset"] for a in r.json()["accepts"]}
+    fees = {a["asset"] for a in env.client.get("/fees").json()["audit_fee"]["assets_accepted"]}
+    assert "XRP" in assets and "RLUSD" in assets and assets <= fees | {"XRP"}
+    v1 = json.loads(_b64.b64decode(r.headers["x-payment-required"]))
+    assert {a["asset"] for a in v1["accepts"]} >= {"XRP", "RLUSD"}

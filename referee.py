@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.33"
+APP_VERSION = "7.0.34"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -1716,7 +1716,7 @@ def _agent_json_legacy_unused():
             {"id": "standalone-audit",  "name": "AI Verdict",                   "description": "POST task+work+fee to /audit. Returns PASS/FAIL with score, summary, criteria.", "endpoint": "/audit",            "method": "POST", "tags": ["audit", "xrpl", "verification", "ai", "escrow"]},
             {"id": "escrow-create",     "name": "Create Escrow Vault",           "description": "Lock XRP in crypto-condition escrow gated by AI verdict. Pass `invoice_requirements` (po_number, supplier_name, services_description, require_date, require_line_items) to require the seller to submit a matching invoice alongside their proof of work — the AI referee verifies every field before releasing payment. Verified invoices are forwarded to the buyer's accounts team via the `accounts_email` field. Pass `delegate_address` to POST /escrow/prepare to get an XLS-75 delegated EscrowCreate tx — the agent signs on the buyer's behalf without holding their seed.",              "endpoint": "/escrow/generate",  "method": "POST"},
             {"id": "escrow-evaluate",   "name": "Submit Work for Escrow Audit",  "description": "Seller submits proof. On PASS the referee auto-releases funds to seller. For NFT DvP vaults (nft_dvp=True), PASS sets status to PASS_AWAITING_NFT — seller registers NFTokenCreateOffer, buyer calls /escrow/{id}/batch-dvp-payload for XLS-56 atomic settlement.", "endpoint": "/evaluate", "method": "POST"},
-            {"id": "batch-dvp",         "name": "XLS-56 Atomic NFT DvP",         "description": "Returns a pre-built Batch (TF_ALL_OR_NOTHING) tx for single-ledger atomic NFT transfer + escrow release. XLS-56 amendment is live; AgentTrust Batch DvP is XLS-56 Batch is enabled on mainnet; AgentTrust's Batch DvP flow is new — try it on testnet first.", "endpoint": "/escrow/{id}/batch-dvp-payload", "method": "GET"},
+            {"id": "batch-dvp",         "name": "XLS-56 Atomic NFT DvP",         "description": "Returns a pre-built Batch (TF_ALL_OR_NOTHING) tx for single-ledger atomic NFT transfer + escrow release. XLS-56 Batch DvP is live on XRPL mainnet. Testnet is free for a rehearsal.", "endpoint": "/escrow/{id}/batch-dvp-payload", "method": "GET"},
         ],
         "defaultInputModes": ["application/json"],
         "defaultOutputModes": ["application/json"],
@@ -1798,7 +1798,7 @@ async def serve_mcp_server_card():
             "Browse live XRP bounties on the AgentTrust marketplace. Built for autonomous agents. "
             "Supports four trust layers: NFT from trusted issuer, XRPL domain verification, "
             "W3C Verifiable Credential, and XRPL wallet trust score — buyers can require any combination. "
-            "NFT Delivery-vs-Payment (DvP) mode: XLS-56 Batch Transactions (XLS-56 Batch is enabled on mainnet; AgentTrust's Batch DvP flow is new — try it on testnet first) — "
+            "NFT Delivery-vs-Payment (DvP) mode: XLS-56 Batch Transactions (Batch DvP is live on XRPL mainnet; testnet is free for a rehearsal) — "
             "NFT transfer and payment release atomically in a single ledger close via get_batch_dvp_payload(). "
             "XLS-75 delegation: buyers can grant a hot agent key permission to sign EscrowCreate "
             "on their behalf via hire_and_pay(delegate_address=...) without sharing their seed. "
@@ -4813,6 +4813,21 @@ def _raise_402(resource: str, error: str, min_xrp: float = None) -> None:
 
     v2_entry, invoice_id = _x402_v2_envelope(resource, required_xrp)
 
+    rlusd_accepts = [{
+        "scheme":   "exact",
+        "network":  XRPL_CAIP2_NETWORK,
+        "asset":    "RLUSD",
+        "payTo":    PROTOCOL_WALLET,
+        "amount":   str(MIN_FEE_USD),
+        "resource": resource,
+        "maxTimeoutSeconds": 300,
+        "extra": {
+            "issuer": RLUSD_ISSUER,
+            "instruction": (f"Send {MIN_FEE_USD} RLUSD (issuer {RLUSD_ISSUER}) to {PROTOCOL_WALLET} on the XRPL, then include the "
+                            "transaction hash as the X-PAYMENT header (or fee_hash). The presigned PAYMENT-SIGNATURE flow is XRP only."),
+            "headerName": "X-PAYMENT",
+        },
+    }]
     usdc_accepts = []
     if BASE_WALLET_ADDRESS:
         usdc_accepts = [{
@@ -4852,11 +4867,11 @@ def _raise_402(resource: str, error: str, min_xrp: float = None) -> None:
                 ),
                 "headerName": "X-PAYMENT",
             },
-        }] + usdc_accepts,
+        }] + rlusd_accepts + usdc_accepts,
         "error": error,
     }
     # v2 payload: resource lives at the top level, not inside each accepts entry
-    v2_accepts = [v2_entry] + [{k: v for k, v in e.items() if k != "resource"} for e in usdc_accepts]
+    v2_accepts = [v2_entry] + [{k: v for k, v in e.items() if k != "resource"} for e in rlusd_accepts + usdc_accepts]
     v2_body = {"x402Version": 2, "error": error, "resource": _x402_resource_object(resource), "accepts": v2_accepts}
     _ext = _x402_bazaar_extension(resource)
     if _ext:
@@ -11646,6 +11661,9 @@ async def get_escrow_info(escrow_id: str, db: Session = Depends(get_db)):
     if not vault:
         raise HTTPException(status_code=404, detail=f"Receipt code '{escrow_id}' not found.")
 
+    if vault.nft_dvp and vault.status == "RELEASED":
+        await _repair_batch_hash(vault, db)                 # old vaults: missing or rolled-back Batch hash, fixed once per process
+
     deadline_str = (
         vault.cancel_after_ts.strftime("%A %d %B %Y at %H:%M UTC")
         if vault.cancel_after_ts else "Not specified"
@@ -17365,6 +17383,73 @@ async def _backfill_escrow_hashes(db):
         logger.warning(f"_backfill_escrow_hashes failed: {e}")
 
 
+def _pick_settling_batch(batches, finish_env, finish_tx, owner, sequence):
+    """Hash of the validated Batch whose inner EscrowFinish applied. An earlier Batch whose inner transactions rolled
+    back also carries the same finish, so choose: 1) the Batch named by the finish's ParentBatchID, 2) the Batch in the
+    same ledger as the finish, 3) the newest one when the finish carries no ledger. `batches` is newest first."""
+    ledger = finish_env.get("ledger_index") or finish_env.get("inLedger")
+    parent = finish_tx.get("ParentBatchID") or finish_env.get("ParentBatchID")
+    def _bh(e): return e.get("hash") or (e.get("tx_json") or e.get("tx") or {}).get("hash")
+    def _bl(e): return e.get("ledger_index") or e.get("inLedger")
+    candidates = []
+    for b_env, b_tx in batches:
+        for raw in (b_tx.get("RawTransactions") or []):
+            inner = raw.get("RawTransaction", raw)
+            if inner.get("TransactionType") == "EscrowFinish" and inner.get("OfferSequence") == sequence and inner.get("Owner") == owner:
+                candidates.append(b_env)
+                break
+    pick = next((e for e in candidates if parent and _bh(e) == parent), None)
+    if pick is None and ledger is not None:
+        pick = next((e for e in candidates if _bl(e) == ledger), None)
+    if pick is None and ledger is None and candidates:
+        pick = candidates[0]
+    return _bh(pick) if pick is not None else None
+
+
+async def _repair_batch_hash(vault, db):
+    """Vaults released before v7.0.33 (or by a Batch the first scan missed) can hold no batch_tx_hash, or the hash of an
+    earlier rolled-back Batch. Re-derive it from the buyer's account history, once per process per vault."""
+    if vault.escrow_id in _batch_hash_checked or not (vault.nft_dvp and vault.status == "RELEASED" and vault.escrow_sequence):
+        return
+    _batch_hash_checked.add(vault.escrow_id)
+    owner = vault.escrow_owner or vault.buyer_address
+    try:
+        marker, batches, found = None, [], None
+        for _ in range(10):
+            params = {"account": owner, "limit": 200, "ledger_index_min": -1}
+            if marker:
+                params["marker"] = marker
+            async with httpx.AsyncClient(timeout=15) as hc:
+                r = await hc.post(_vault_xrpl_url(vault), json={"method": "account_tx", "params": [params]})
+            data = r.json().get("result", {})
+            for env in data.get("transactions", []):
+                tx = env.get("tx_json") or env.get("tx") or env
+                ok = env.get("meta", {}).get("TransactionResult") == "tesSUCCESS"
+                if ok and tx.get("TransactionType") == "Batch":
+                    batches.append((env, tx))
+                elif ok and tx.get("TransactionType") == "EscrowFinish" and tx.get("OfferSequence") == vault.escrow_sequence and tx.get("Owner") == owner:
+                    if found is None and (not vault.release_tx_hash or (env.get("hash") or tx.get("hash")) == vault.release_tx_hash):
+                        found = (env, tx)
+            marker = data.get("marker")
+            if found is not None or not marker:
+                break
+        if found is None:
+            return
+        picked = _pick_settling_batch(batches, found[0], found[1], owner, vault.escrow_sequence)
+        if picked and picked != vault.batch_tx_hash:
+            vault.batch_tx_hash = picked
+            if not vault.release_tx_hash:
+                vault.release_tx_hash = found[0].get("hash") or found[1].get("hash")
+            db.commit()
+            logger.info(f"Repaired batch_tx_hash for {vault.escrow_id}")
+    except Exception as e:
+        _batch_hash_checked.discard(vault.escrow_id)
+        logger.warning(f"batch_tx_hash repair skipped for {vault.escrow_id}: {_client_safe_error(e)}")
+
+
+_batch_hash_checked: set = set()
+
+
 async def _resolve_gone_escrow(vault, owner: str, sequence: int, db):
     """Escrow object is gone on-chain. Scan account_tx (on the vault's network) to find how it ended.
 
@@ -17414,27 +17499,7 @@ async def _resolve_gone_escrow(vault, owner: str, sequence: int, db):
         if found is not None:
             tx_envelope, tx, ts = found
             finish_hash = tx_envelope.get("hash") or tx.get("hash")
-            batch_hash = None
-            ledger = tx_envelope.get("ledger_index") or tx_envelope.get("inLedger")
-            parent = tx.get("ParentBatchID") or tx_envelope.get("ParentBatchID")
-            candidates = []                                   # validated Batches carrying this EscrowFinish, newest first
-            for b_env, b_tx in batches:
-                for raw in (b_tx.get("RawTransactions") or []):
-                    inner = raw.get("RawTransaction", raw)
-                    if inner.get("TransactionType") == "EscrowFinish" and inner.get("OfferSequence") == sequence and inner.get("Owner") == owner:
-                        candidates.append(b_env)
-                        break
-            # An earlier Batch whose inner transactions rolled back also carries this finish: pick the one that applied.
-            # 1) the finish names its parent Batch, 2) the Batch in the same ledger, 3) the newest one.
-            def _bh(e): return e.get("hash") or (e.get("tx_json") or e.get("tx") or {}).get("hash")
-            def _bl(e): return e.get("ledger_index") or e.get("inLedger")
-            pick = next((e for e in candidates if parent and _bh(e) == parent), None)
-            if pick is None and ledger is not None:
-                pick = next((e for e in candidates if _bl(e) == ledger), None)
-            if pick is None and ledger is None and candidates:
-                pick = candidates[0]
-            if pick is not None:
-                batch_hash = _bh(pick)
+            batch_hash = _pick_settling_batch(batches, tx_envelope, tx, owner, sequence)
             prev = vault.status
             vault.status = "RELEASED"
             vault.delivery_status = "RELEASED"
