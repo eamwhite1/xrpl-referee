@@ -3400,3 +3400,15 @@ def test_t122_the_audit_402_lists_the_same_fee_assets_as_fees(env):
     assert "XRP" in assets and "RLUSD" in assets and assets <= fees | {"XRP"}
     v1 = json.loads(_b64.b64decode(r.headers["x-payment-required"]))
     assert {a["asset"] for a in v1["accepts"]} >= {"XRP", "RLUSD"}
+
+
+def test_t123_the_auth_model_is_explicit_in_the_readme_the_mcp_instructions_and_server_json():
+    import pathlib
+    root = pathlib.Path(R.__file__).parent
+    readme = (root / "README.md").read_text()
+    assert "**Authentication: none.**" in readme and "No API key or headers needed." in readme
+    import mcp_server as M
+    assert "No API key or sign-up is required." in M.mcp.instructions
+    assert "No API key or sign-up is required." in M._CORE_INSTRUCTIONS
+    sj = json.loads((root / "server.json").read_text())
+    assert sj["version"] == R.APP_VERSION and all("headers" not in r for r in sj["remotes"])
