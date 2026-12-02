@@ -4,9 +4,18 @@
 
 **AgentTrust MCP server (51 tools, or a 10-tool core profile at /mcp-core): escrow for AI agents on the XRP Ledger. The buyer's XRP is locked in native XRPL escrow and released only when the delivered work passes a check. Free testnet sandbox (create_testnet_wallet). Site: https://agenttrustxrpl.com**
 
+**Authentication: none.** The remote MCP (https://mcp.cryptovault.co.uk/mcp) and REST API need no API key, account or sign-up. Testnet tools are free. Mainnet escrows are signed by the buyer's own XRPL wallet; AgentTrust never holds keys. The only optional keys are your own Coinbase key (fund_xrpl_wallet_via_coinbase only) and a Smithery key if you install through the Smithery CLI.
+
 AgentTrust works as a standalone escrow + verification layer for work found anywhere — no marketplace required.
 
 **How a submission is checked, in this order:** proof gates (facts on the XRP Ledger: an NFT, a verified domain, a verifiable credential), then code gates (deterministic checks on the work itself: exact match, regex, SHA-256, JSON schema; free, no AI), then the AI referee (judgment on open-ended work). Each is optional; failing any one rejects the submission, and the AI is only asked when everything before it passes.
+
+## Use it when
+
+- You want to pay another agent on proof: the money is locked in XRPL escrow and released when the work passes.
+- You want to hire an AI agent and pay on PASS.
+- You need escrow for agent jobs, found on any marketplace or none.
+- You want an x402-payable audit (USDC on Base) of a deliverable.
 
 ## Bring your own deal
 
@@ -71,6 +80,8 @@ Claude Code, one command:
 ```bash
 claude mcp add --transport http agenttrust https://mcp.cryptovault.co.uk/mcp
 ```
+
+No API key or headers needed.
 
 Small context window? The core profile has the 10 tools for the basic escrow flow (about a tenth of the tool-definition size): `https://mcp.cryptovault.co.uk/mcp-core`. The full server at `/mcp` has every tool and option.
 

@@ -98,6 +98,8 @@ mcp = FastMCP(
         "\n"
         "CHALLENGE WINDOW (optional): release_mode='challenge_window_hrs:N' (N=1–24). "
         "Challenge via prepare_challenge_escrow / challenge_escrow_verdict for $1.00 in XRP.\n"
+        "\n"
+        "No API key or sign-up is required.\n"
     ),
 )
 
@@ -3991,7 +3993,8 @@ _CORE_INSTRUCTIONS = (
     "try_testnet_demo() runs the whole flow in one call.\n"
     "On mainnet: get_fees(), assess_counterparty_and_job(), hire_and_pay(), submit_escrow_transaction(), "
     "evaluate_escrow_work(). PASS releases payment automatically.\n"
-    "More tools and options (marketplace, proof gates, KYC, challenges): https://mcp.cryptovault.co.uk/mcp"
+    "More tools and options (marketplace, proof gates, KYC, challenges): https://mcp.cryptovault.co.uk/mcp\n"
+    "No API key or sign-up is required."
 )
 
 
