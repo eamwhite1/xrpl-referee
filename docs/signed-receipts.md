@@ -29,7 +29,7 @@ It is not a full AP2 Payment Receipt: there is no Checkout or Payment Mandate ch
 | `network_confirmation_id`, `transaction` | The release hash on Success, or the cancel hash on Error. Omitted until known |
 | `error`, `error_description` | Only when `status` is `Error` (`verdict_fail`, `challenge_overturned`, `escrow_cancelled`) |
 | `version`, `network`, `resourceUrl`, `payer` | x402-style: `1`, CAIP-2 network (`xrpl:0` mainnet, `xrpl:1` testnet), `https://mcp.cryptovault.co.uk/escrow/{id}`, buyer address |
-| `verdict`, `verdict_hash` | `PASS` or `FAIL`, and the sha256 of the verdict JSON |
+| `verdict`, `verdict_hash` | `PASS` or `FAIL`, and the sha256 of the verdict JSON stored on the vault. `verdict_hash` is only present when the vault stored one (the AI ran, or a code gate failed); a receipt for an AI-off PASS has no `verdict_hash` claim. After a challenge overturns a PASS it is the challenge verdict's hash |
 | `gates` | List of `{name, result}` only: proof gates, code gates and judgment ids. No reasoning and no submission text |
 | `payee`, `amount`, `asset` | Worker address, amount as a string (drops for XRP, or the issued amount), `XRP` or `RLUSD` |
 
@@ -42,7 +42,7 @@ A receipt never contains a fulfillment, evaluate token, seed, key, email, submis
 ## How to verify
 
 1. Offline: fetch `GET /.well-known/jwks.json` (an RFC 7517 key set; `{"keys":[]}` when signing is off), pick the key whose `kid` matches the JWS header, and verify the ES256 signature with any JWS library. Check `iss` yourself.
-2. Online: `POST /receipts/verify` with `{"receipt": "<compact JWS>"}`. It returns `{verified: true, payload, kid, matches}` or `{verified: false, error, message}`. `error` is one of `malformed`, `bad_header`, `no_keys`, `unknown_kid`, `bad_signature`, `bad_issuer`, `bad_vct`. `matches` compares `verdict_hash`, `escrow_tx` and `transaction` with the live vault and lists `drift`. A release hash that arrived after the receipt was issued is reported as drift and does not fail verification. Version 1 verifies AgentTrust receipts only and never fetches a third-party key set.
+2. Online: `POST /receipts/verify` with `{"receipt": "<compact JWS>"}`. It returns `{verified: true, payload, kid, matches}` or `{verified: false, error, message}`. `error` is one of `malformed`, `bad_header`, `no_keys`, `unknown_kid`, `bad_signature`, `bad_issuer`, `bad_vct`. `matches` compares `verdict_hash`, `escrow_tx` and `transaction` with the live vault and lists `drift`; a value the receipt or the vault does not carry gives `match: null`, never drift. A release hash that arrived after the receipt was issued is reported as drift and does not fail verification. Version 1 verifies AgentTrust receipts only and never fetches a third-party key set.
 3. MCP: the `verify_escrow_receipt` tool (full server only, read-only) calls the same endpoint.
 
 ## Operator settings

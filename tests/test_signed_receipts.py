@@ -66,7 +66,7 @@ def test_t123_a_pass_returns_a_receipt_with_the_agreed_claims(env, key):
     v = vault(env, eid)
     assert c["vct"] == "agenttrust.escrow_receipt.1" and c["status"] == "Success" and c["verdict"] == "PASS"
     assert c["payment_id"] == eid and c["iss"] == "https://mcp.cryptovault.co.uk" and c["network"] in ("xrpl:0", "xrpl:1")
-    assert c["verdict_hash"] == hashlib.sha256(json.dumps(b["verdict_detail"], sort_keys=True).encode()).hexdigest()
+    assert "verdict_hash" not in c and vault(env, eid).verdict_hash is None                  # AI-off: nothing stored, so no claim
     assert c["psp_confirmation_id"] == v.escrow_tx_hash == "CD" * 32                      # the "escrow_tx" claim
     assert isinstance(c["iat"], int) and c["issuedAt"] == c["iat"] and len(c["reference"]) == 64
     assert c["resourceUrl"] == f"https://mcp.cryptovault.co.uk/escrow/{eid}" and c["payer"] == v.buyer_address and c["payee"] == "rWorker1"
@@ -79,6 +79,7 @@ def test_t123_a_judged_pass_lists_its_gates_by_name_and_result_only(env, key):
     b = submit(env, sid, TRY_GOOD, True).json()
     assert b["verdict"] == "PASS"
     c = _claims(env, vault(env, eid).receipt_jws)
+    assert c["verdict_hash"] == vault(env, eid).verdict_hash and len(c["verdict_hash"]) == 64          # the AI ran: the stored hash
     assert {g["name"] for g in c["gates"]} == {"c1", "task"} and all(g["result"] == "PASS" for g in c["gates"])
     assert "model reasoning" not in json.dumps(c)
 
@@ -263,3 +264,37 @@ def test_t132_the_mcp_tool_verifies_a_receipt_and_is_on_the_full_server_only(env
     assert ann.readOnlyHint is True and ann.idempotentHint is True and ann.destructiveHint is False
     assert len(full) == R.TOOL_COUNT == 52
     assert "52 tools" in (__import__("pathlib").Path(R.__file__).parent / "server.json").read_text()
+
+
+def test_t133_an_ai_off_receipt_has_no_verdict_hash_claim_and_verify_shows_no_null_live_mismatch(env, key):
+    eid, b = _dvp_pass(env)                                                                  # require_ai_audit false, no AI call
+    assert len(env.gemini_calls) == 0 and vault(env, eid).verdict_hash is None
+    c = _claims(env, b["receipt"])
+    assert "verdict_hash" not in c and c["verdict"] == "PASS"
+    m = env.client.post("/receipts/verify", json={"receipt": b["receipt"]}).json()["matches"]
+    assert m["verdict_hash"] == {"receipt": None, "live": None, "match": None}               # not {receipt: <hash>, live: null}
+    assert m["drift"] == [] and m["escrow_tx"]["match"] is True
+    # an AI-judged receipt still carries the stored hash and matches it
+    sid, eid2 = seed_try_session(env)
+    assert submit(env, sid, TRY_GOOD, True).json()["verdict"] == "PASS"
+    jws = vault(env, eid2).receipt_jws
+    m2 = env.client.post("/receipts/verify", json={"receipt": jws}).json()["matches"]
+    assert m2["verdict_hash"]["match"] is True and m2["verdict_hash"]["live"] == vault(env, eid2).verdict_hash
+    # a code-gate FAIL stores a hash, so its receipt carries and matches it
+    eid3, tok3 = seed_vault(env, source="api", require_ai=True)
+    f = _eval(env, eid3, tok3, "hello").json()
+    m3 = env.client.post("/receipts/verify", json={"receipt": f["receipt"]}).json()["matches"]
+    assert m3["verdict_hash"]["match"] is True and m3["drift"] == []
+
+
+def test_t133_a_receipt_issued_before_7_0_36_with_a_computed_hash_loses_it_on_the_next_refresh(env, key):
+    eid, b = _dvp_pass(env)
+    claims = {**jwt.decode(b["receipt"], options={"verify_signature": False}), "verdict_hash": "ab" * 32}
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        v.receipt_jws = RC.sign(claims)                                                       # the 7.0.35 shape
+        d.commit()
+    assert _claims(env, vault(env, eid).receipt_jws)["verdict_hash"] == "ab" * 32
+    asyncio.run(R.auto_finish_escrow(escrow_id=eid))                                          # release hash arrives: refresh
+    c = _claims(env, vault(env, eid).receipt_jws)
+    assert "verdict_hash" not in c and c["transaction"] == "AB" * 32 and c["iat"] == claims["iat"]
