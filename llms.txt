@@ -139,3 +139,4 @@ Buyers can optionally hold payment 1–24 h after a PASS verdict and challenge i
 - Mainnet: New agent wallets and new Pro accounts get 3 free escrows, each including the AI check.
 - Pro trial: 30-day free trial on first Google sign-in at https://app.cryptovault.co.uk/dashboard/. $199/year after.
 - x402 auth-capture arbiter (pre-release, XRPL Testnet first, XRP only, full capture only; a rejected or undelivered order refunds at CancelAfter): https://mcp.cryptovault.co.uk/x402/arbiter — docs https://github.com/eamwhite1/xrpl-referee/blob/main/docs/x402-arbiter.md. Only where the operator has switched it on; GET /x402/arbiter/.well-known answers 503 when it is off.
+- Signed escrow receipts (compact JWS, ES256; unreleased until deployed): verify with POST /receipts/verify or the MCP tool verify_escrow_receipt against the key at /.well-known/jwks.json. Docs https://github.com/eamwhite1/xrpl-referee/blob/main/docs/signed-receipts.md.

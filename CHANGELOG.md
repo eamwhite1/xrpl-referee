@@ -6,6 +6,17 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.35] - 2026-12-05
+### Added
+- Signed, portable escrow receipts (receipts.py): a compact JWS (ES256, typ `escrow-receipt+jwt`, kid `agenttrust-receipt-1`) recording the job terms as a hash (`reference`), the verdict, `verdict_hash`, the gate results (names and results only), payer, payee, amount, asset and the XRPL escrow hashes, with AP2-style and x402-style field names. It is not a full AP2 Payment Receipt and not an x402 offer-receipt. See docs/signed-receipts.md (T123, T131)
+- A receipt is issued when evaluate produces a PASS or FAIL (including the code-gate FAIL early return), never on HELD or INCONCLUSIVE; stored on the new `escrow_vault.receipt_jws` column, idempotent with a stable `iat`, and returned as `receipt` on the evaluate responses, `GET /escrow/{id}` and `GET /escrow/{id}/receipt` (T123, T124, T125, T128)
+- The receipt is re-signed, keeping the original `iat`, when the release or cancel hash appears (auto-finish, sweepers, the ledger resolver) and when a challenge overturns a PASS (T129)
+- `GET /.well-known/jwks.json` (RFC 7517, public key only, `{"keys":[]}` when signing is off) and `POST /receipts/verify`: checks the signature against our key set and `iss` against `RECEIPT_ISS`, returns `{verified, payload, kid, matches}` or `{verified: false, error, message}`, and for our own vaults compares `verdict_hash`, `escrow_tx` and `transaction` with the live row, reporting drift without failing verification (T127, T130)
+- New MCP tool `verify_escrow_receipt` on the full server only (52 tools; the 10-tool core profile is unchanged) (T132)
+- Receipts are off unless `RECEIPT_SIGNING_KEY` (P-256 PEM) is set; with no or an unusable key evaluate and `GET /escrow/{id}` work as before with no receipt (T130). No receipt or log line holds a secret, fulfillment, token, submission text, reasoning or email (T126)
+
+---
+
 ## [7.0.34] - 2026-12-01
 ### Fixed
 - Batch DvP copy in the MCP `get_batch_dvp_payload` description and the capability listings now says Batch DvP is live on XRPL mainnet (vault AT-DVP2-1130 settled through Batch 267A1A81BBF094A4B529510D19197AEDCF0DD09C5B292241D6EF5F4DEEC88E0D) and testnet is free for a rehearsal

@@ -41,16 +41,16 @@ def test_t23_domain_normalisation():
 # ---------------------------------------------------------------------------
 
 def test_t24_version():
-    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.34."""
+    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.35."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     from referee import APP_VERSION
-    assert APP_VERSION == "7.0.34", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.34"
+    assert APP_VERSION == "7.0.35", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.35"
     server_json_path = os.path.join(repo_root, "server.json")
     if os.path.exists(server_json_path):
         with open(server_json_path) as f:
             sj = json.load(f)
-        assert sj["version"] == "7.0.34", f"server.json version={sj['version']!r}, expected 7.0.34"
+        assert sj["version"] == "7.0.35", f"server.json version={sj['version']!r}, expected 7.0.35"
 
 
 # ---------------------------------------------------------------------------
@@ -3402,7 +3402,7 @@ def test_t122_the_audit_402_lists_the_same_fee_assets_as_fees(env):
     assert {a["asset"] for a in v1["accepts"]} >= {"XRP", "RLUSD"}
 
 
-def test_t123_the_auth_model_is_explicit_in_the_readme_the_mcp_instructions_and_server_json():
+def test_t122b_the_auth_model_is_explicit_in_the_readme_the_mcp_instructions_and_server_json():
     import pathlib
     root = pathlib.Path(R.__file__).parent
     readme = (root / "README.md").read_text()
@@ -3412,3 +3412,4 @@ def test_t123_the_auth_model_is_explicit_in_the_readme_the_mcp_instructions_and_
     assert "No API key or sign-up is required." in M._CORE_INSTRUCTIONS
     sj = json.loads((root / "server.json").read_text())
     assert sj["version"] == R.APP_VERSION and all("headers" not in r for r in sj["remotes"])
+

@@ -689,6 +689,8 @@ async def evaluate_escrow_work(
     a PASS sets the status to PASS_CHALLENGE_WINDOW rather than releasing immediately.
     The response includes challenge_deadline — the buyer has N hours to challenge the
     verdict before payment releases automatically.
+
+    On a PASS or FAIL the response includes receipt: a signed, portable escrow receipt (compact JWS).
     """
     async with httpx.AsyncClient(timeout=90.0) as client:
         body: dict = {
@@ -996,6 +998,7 @@ async def get_escrow_info(
         escrow_sequence, status, submission_count, attempts_remaining.
         On RELEASED escrows: release_tx_hash and explorer_url (livenet.xrpl.org link)
         for proof of payment. On CANCELLED: cancel_tx_hash and explorer_url.
+        receipt: the signed escrow receipt (compact JWS) once there is a PASS or FAIL verdict.
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.get(f"{REFEREE_BASE}/escrow/{escrow_id}")
@@ -1006,6 +1009,33 @@ async def get_escrow_info(
                 raise RuntimeError(f"request_failed http_{res.status_code}: {res.json()}")
             except Exception:
                 raise RuntimeError(f"request_failed http_{res.status_code}: {res.text}")
+        return res.json()
+
+
+@mcp.tool(annotations=ToolAnnotations(
+    title="Verify Escrow Receipt",
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=True,
+))
+async def verify_escrow_receipt(
+    receipt: Annotated[str, Field(
+        title="Receipt",
+        description="The compact JWS (header.payload.signature) from the receipt field of evaluate_escrow_work or get_escrow_info.",
+    )],
+) -> dict:
+    """
+    Check an AgentTrust escrow receipt's signature against the key published at GET /.well-known/jwks.json.
+
+    Read-only. Verifies AgentTrust receipts only. Returns verified (true or false), the payload and kid on success,
+    or error and message on failure. If the receipt's payment_id is one of our vaults, matches compares the receipt
+    with the live row and lists any drift (for example a release hash that arrived after the receipt was issued).
+    """
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        res = await client.post(f"{REFEREE_BASE}/receipts/verify", json={"receipt": receipt})
+        if not res.is_success:
+            raise RuntimeError(f"request_failed http_{res.status_code}: {res.text[:300]}")
         return res.json()
 
 

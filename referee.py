@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.34"
+APP_VERSION = "7.0.35"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -57,6 +57,7 @@ from xrpl.utils import xrp_to_drops
 # XUMM SDK removed — using direct HTTP calls instead (no dependency conflict)
 
 # Database Imports
+from sqlalchemy import event, inspect as sa_inspect
 from sqlalchemy import create_engine, Column, Integer, String, Float, DateTime, Boolean, Text, text, or_, Numeric, BigInteger
 from sqlalchemy.dialects.postgresql import JSONB, ARRAY
 from sqlalchemy.exc import OperationalError as SAOperationalError, InterfaceError as SAInterfaceError, DBAPIError as SADBAPIError
@@ -325,6 +326,14 @@ try:
     app.router.routes.extend(_x402_arbiter_router.routes)   # plain routes, like every other @app route (app.routes stays path-addressable)
 except Exception as _x402_err:  # never let an optional adapter stop the API from starting
     logger.error(f"x402 arbiter adapter not loaded: {_x402_err}", exc_info=True)
+
+# Signed, portable escrow receipts (compact JWS, ES256; off unless RECEIPT_SIGNING_KEY is set; see receipts.py)
+try:
+    import receipts as _receipts
+    app.router.routes.extend(_receipts.router.routes)
+except Exception as _receipts_err:  # never let an optional feature stop the API from starting
+    _receipts = None
+    logger.error(f"receipts not loaded: {_receipts_err}", exc_info=True)
 
 
 @app.exception_handler(PaymentRequired)
@@ -1511,6 +1520,7 @@ _A2A_SKILL_EXAMPLES = {
     "challenge_escrow_verdict": "Challenge the FAIL verdict on escrow AT-1042 and ask for a senior re-review.",
     "reissue_evaluate_token": "I lost the evaluate token for escrow AT-1042; issue a new one.",
     "get_escrow_info": "What is the status of escrow AT-1042?",
+    "verify_escrow_receipt": "Verify the signed receipt I was given for escrow AT-1042.",
     "list_marketplace_jobs": "Show open XRP bounties I can claim right now.",
     "get_rlusd_quote": "How much RLUSD would 10 XRP buy right now?",
     "list_marketplace_skills": "List agent skills for hire on the marketplace.",
@@ -2585,6 +2595,7 @@ class EscrowVault(Base):
     models_used          = Column(ARRAY(String), nullable=True)
     prompt_version       = Column(String,  nullable=True)
     verdict_hash         = Column(String,  nullable=True)    # sha256 of full verdict JSON
+    receipt_jws          = Column(Text,    nullable=True)    # signed escrow receipt (compact JWS), see receipts.py
     evaluation_verdicts  = Column(JSONB,   nullable=True)    # per-criterion results
     challenge_deadline    = Column(DateTime(timezone=True), nullable=True)
     challenge_fee_hash    = Column(String,  nullable=True)
@@ -3740,6 +3751,7 @@ def run_migrations():
         "ALTER TABLE escrow_vault ADD COLUMN IF NOT EXISTS models_used           TEXT[]",
         "ALTER TABLE escrow_vault ADD COLUMN IF NOT EXISTS prompt_version        VARCHAR",
         "ALTER TABLE escrow_vault ADD COLUMN IF NOT EXISTS verdict_hash          VARCHAR",
+        "ALTER TABLE escrow_vault ADD COLUMN IF NOT EXISTS receipt_jws           TEXT",
         "ALTER TABLE escrow_vault ADD COLUMN IF NOT EXISTS evaluation_verdicts   JSONB",
         "ALTER TABLE escrow_vault ADD COLUMN IF NOT EXISTS challenge_deadline      TIMESTAMPTZ",
         "ALTER TABLE escrow_vault ADD COLUMN IF NOT EXISTS challenge_fee_hash      VARCHAR",
@@ -4267,8 +4279,82 @@ RESEND_FROM             = os.getenv("RESEND_FROM", "noreply@cryptovault.co.uk")
 WEBHOOK_SIGNING_SECRET  = os.getenv("WEBHOOK_SIGNING_SECRET", "")
 DELIVERY_EXPIRY_DAYS = 7
 SITE_URL             = os.getenv("SITE_URL", "https://agenttrustxrpl.com")
-TOOL_COUNT           = 51
+TOOL_COUNT           = 52
 RATING_LINK_TTL_S    = 7 * 24 * 3600  # 7 days
+
+
+def _receipt_terms(vault) -> dict:
+    """The job terms that `reference` hashes. No emails, callback_url, tokens or submissions."""
+    return {
+        "task_description": vault.task_description, "criteria_v2": vault.criteria_v2,
+        "require_nft_proof": bool(vault.require_nft_proof), "required_nft_issuer": vault.required_nft_issuer,
+        "required_domain": vault.required_domain, "required_vc_issuer_did": vault.required_vc_issuer_did,
+        "nft_dvp": bool(vault.nft_dvp), "amount_xrp": vault.amount_xrp, "amount_rlusd": vault.amount_rlusd,
+        "currency": vault.currency, "buyer_address": vault.buyer_address, "worker_address": vault.worker_address,
+        "network": vault.network or "mainnet",
+    }
+
+
+def _receipt_state(vault, verdict: str, verdict_hash, gates: list):
+    """(verdict, verdict_hash, error, error_description) after applying a challenge outcome or a cancellation."""
+    error = error_description = None
+    if getattr(vault, "challenge_outcome", None) == "PASS_OVERTURNED":
+        verdict = "FAIL"
+        verdict_hash = getattr(vault, "challenge_verdict_hash", None) or verdict_hash
+        error, error_description = "challenge_overturned", "A challenge review overturned the PASS verdict."
+    elif verdict == "PASS" and getattr(vault, "cancel_tx_hash", None) and not (vault.release_tx_hash or vault.auto_finish_hash):
+        error, error_description = "escrow_cancelled", "The escrow was cancelled and the payment was not released."
+    return verdict, verdict_hash, error, error_description
+
+
+def issue_vault_receipt(vault, verdict: str, verdict_hash=None, gates=None) -> Optional[str]:
+    """Issue or refresh the vault's receipt for a PASS or FAIL verdict. Stores it on vault.receipt_jws (the caller
+    commits). Never raises and never blocks the flow: with no signing key it returns whatever receipt is already stored."""
+    try:
+        if _receipts is None or verdict not in ("PASS", "FAIL") or not _receipts.signing_enabled():
+            return vault.receipt_jws
+        verdict, verdict_hash, error, error_description = _receipt_state(vault, verdict, verdict_hash, gates or [])
+        jws = _receipts.issue_or_refresh(
+            vault.receipt_jws, escrow_id=vault.escrow_id, terms=_receipt_terms(vault), verdict=verdict,
+            verdict_hash=verdict_hash, gates=gates or [], escrow_tx_hash=vault.escrow_tx_hash,
+            release_hash=vault.release_tx_hash or vault.auto_finish_hash, cancel_hash=vault.cancel_tx_hash,
+            error=error, error_description=error_description)
+        if jws:
+            vault.receipt_jws = jws
+    except Exception as e:
+        logger.warning(f"Receipt skipped for {getattr(vault, 'escrow_id', '?')}: {type(e).__name__}")
+    return vault.receipt_jws
+
+
+def refresh_vault_receipt(vault) -> None:
+    """Re-sign an existing receipt when the release or cancel hash appears or a challenge changes the outcome, keeping the
+    original iat. Reuses the stored verdict, verdict_hash and gates from the receipt itself."""
+    try:
+        if _receipts is None or not vault.receipt_jws:
+            return
+        old = _receipts.decode_unverified(vault.receipt_jws) or {}
+        if old.get("verdict") in ("PASS", "FAIL"):
+            issue_vault_receipt(vault, old["verdict"], old.get("verdict_hash"),
+                                [{"name": g.get("name"), "result": g.get("result")} for g in old.get("gates", [])])
+    except Exception as e:
+        logger.warning(f"Receipt refresh skipped: {type(e).__name__}")
+
+
+_RECEIPT_TRIGGER_FIELDS = ("release_tx_hash", "auto_finish_hash", "cancel_tx_hash", "challenge_outcome", "challenge_verdict_hash")
+
+
+@event.listens_for(Session, "before_flush")
+def _refresh_receipts_before_flush(session, flush_context, instances):
+    """Every code path that records a release hash, a cancel hash or a challenge outcome (auto-finish, sweepers, the
+    ledger resolver, the challenge review) gets its receipt refreshed in the same transaction."""
+    for obj in list(session.dirty):
+        if isinstance(obj, EscrowVault) and obj.receipt_jws:
+            try:
+                state = sa_inspect(obj)
+                if any(state.attrs[f].history.has_changes() for f in _RECEIPT_TRIGGER_FIELDS):
+                    refresh_vault_receipt(obj)
+            except Exception:
+                pass
 
 
 def escrow_status_url(escrow_id: str) -> str:
@@ -11748,6 +11834,7 @@ async def get_escrow_info(escrow_id: str, db: Session = Depends(get_db)):
         "prompt_version":          vault.prompt_version,
         "verdict_hash":            vault.verdict_hash,
         "evaluation_verdicts":     vault.evaluation_verdicts,
+        "receipt":                 vault.receipt_jws,
         # Webhook / metadata (callback_url never returned — it may contain tokens)
         "callback_configured":     bool(vault.callback_url),
         "metadata":                _safe_json_loads(vault.metadata_json),
@@ -12166,6 +12253,7 @@ async def _evaluate_work_inner(req: AuditRequest, request: Request, db: Session)
             for f in gate_failures
         ]
         vault.verdict_hash = hashlib.sha256(json.dumps(verdict_dict, sort_keys=True).encode()).hexdigest()
+        issue_vault_receipt(vault, "FAIL", vault.verdict_hash, [{"name": r["criterion_id"], "result": r["verdict"]} for r in (_code_rows + _proof_rows)])
         db.commit()
         _gate_explorer_base = "https://testnet.xrpl.org" if _is_testnet else "https://livenet.xrpl.org"
         _gate_explorer_links = {}
@@ -12175,6 +12263,7 @@ async def _evaluate_work_inner(req: AuditRequest, request: Request, db: Session)
             "escrow_id": req.escrow_id,
             "status": "rejected",
             "verdict": "FAIL",
+            "receipt": vault.receipt_jws,
             "verdict_detail": verdict_dict,
             "score": 0,
             "checks_run": checks_run,
@@ -12422,6 +12511,10 @@ async def _evaluate_work_inner(req: AuditRequest, request: Request, db: Session)
     if not skip_ai:
         vh = hashlib.sha256(json.dumps(verdict_dict, sort_keys=True).encode()).hexdigest()
         vault.verdict_hash = vh
+    issue_vault_receipt(
+        vault, verdict_dict.get("verdict"),
+        vault.verdict_hash or hashlib.sha256(json.dumps(verdict_dict, sort_keys=True).encode()).hexdigest(),
+        [{"name": r.get("criterion_id"), "result": r.get("verdict")} for r in (_resp_criteria or [])])
     db.commit()
 
     is_approved          = verdict_dict.get("verdict") == "PASS"
@@ -12458,6 +12551,7 @@ async def _evaluate_work_inner(req: AuditRequest, request: Request, db: Session)
                 "escrow_id":            req.escrow_id,
                 "status":               "pass_awaiting_nft",
                 "verdict":              "PASS",
+                "receipt": vault.receipt_jws,
                 "verdict_detail":       verdict_dict,
                 "checks_run":         checks_run,
                 "ai":                 _ai_info,
@@ -12523,6 +12617,7 @@ async def _evaluate_work_inner(req: AuditRequest, request: Request, db: Session)
                 "escrow_id":          req.escrow_id,
                 "status":             "approved",
                 "verdict":            "PASS",
+                "receipt": vault.receipt_jws,
                 "verdict_detail":     verdict_dict,
                 "checks_run":         checks_run,
                 "ai":                 _ai_info,
@@ -12571,6 +12666,7 @@ async def _evaluate_work_inner(req: AuditRequest, request: Request, db: Session)
                 "escrow_id":            req.escrow_id,
                 "status":               "pass_challenge_window",
                 "verdict":              "PASS",
+                "receipt": vault.receipt_jws,
                 "verdict_detail":       verdict_dict,
                 "checks_run":         checks_run,
                 "ai":                 _ai_info,
@@ -12718,6 +12814,7 @@ async def _evaluate_work_inner(req: AuditRequest, request: Request, db: Session)
         "score":                verdict_dict.get("score"),
         "summary":              verdict_dict.get("details"),
         "criteria_results":     _resp_criteria,
+        "receipt": vault.receipt_jws,
         "verdict_detail":       verdict_dict,
         "checks_run":           checks_run,
         "ai":                   _ai_info,
@@ -13187,6 +13284,55 @@ async def get_batch_dvp_payload(escrow_id: str, db: Session = Depends(get_db)):
             {"type": "EscrowFinish",       "sequence": vault.escrow_sequence,  "note": "Releases XRP payment to seller — Account=buyer for single-account Batch"},
         ],
     }
+
+
+class ReceiptVerifyRequest(BaseModel):
+    receipt: str = PydanticField(..., max_length=16384, description="An AgentTrust escrow receipt: a compact JWS (header.payload.signature).")
+
+
+@app.post("/receipts/verify")
+async def verify_receipt(req: ReceiptVerifyRequest, db: Session = Depends(get_db)):
+    """Verify an AgentTrust escrow receipt against the key published at GET /.well-known/jwks.json.
+
+    v1 verifies AgentTrust receipts only (no third-party key sets are fetched). If payment_id is one of our vaults the
+    response also compares the receipt with the live row. A hash that arrived after the receipt was issued is reported
+    as drift; it does not make the receipt invalid."""
+    if _receipts is None:
+        return {"verified": False, "error": "unavailable", "message": "Receipts are not available on this server."}
+    try:
+        claims = _receipts.verify(req.receipt, expected_iss=_receipts.issuer())
+    except _receipts.ReceiptError as e:
+        return {"verified": False, "error": e.code, "message": e.message}
+    out = {"verified": True, "payload": claims, "kid": _receipts.jwt.get_unverified_header(req.receipt).get("kid")}
+    vault = db.query(EscrowVault).filter(EscrowVault.escrow_id == claims.get("payment_id")).first() if claims.get("payment_id") else None
+    if vault is not None:
+        live_tx = (vault.release_tx_hash or vault.auto_finish_hash) if claims.get("status") == "Success" else vault.cancel_tx_hash
+        def _cmp(name, receipt_val, live_val):
+            return {"receipt": receipt_val, "live": live_val,
+                    "match": (receipt_val == live_val) if (receipt_val is not None and live_val is not None) else None}
+        matches = {
+            "found": True,
+            "verdict_hash": _cmp("verdict_hash", claims.get("verdict_hash"), vault.verdict_hash),
+            "escrow_tx": _cmp("escrow_tx", claims.get("psp_confirmation_id"), vault.escrow_tx_hash),
+            "transaction": _cmp("transaction", claims.get("transaction"), live_tx),
+        }
+        drift = [k for k in ("verdict_hash", "escrow_tx", "transaction") if matches[k]["live"] is not None and matches[k]["receipt"] != matches[k]["live"]]
+        matches["drift"] = drift
+        matches["current_receipt"] = bool(vault.receipt_jws) and vault.receipt_jws == req.receipt
+        out["matches"] = matches
+    else:
+        out["matches"] = {"found": False}
+    return out
+
+
+@app.get("/escrow/{escrow_id}/receipt")
+async def get_escrow_receipt(escrow_id: str, db: Session = Depends(get_db)):
+    """The signed, portable escrow receipt (compact JWS, ES256) for a vault that has a PASS or FAIL verdict.
+    Verify it offline against the key set at jwks_url. 404 when there is no receipt yet or receipts are off."""
+    vault = db.query(EscrowVault).filter(EscrowVault.escrow_id == escrow_id).first()
+    if not vault or not vault.receipt_jws:
+        raise HTTPException(status_code=404, detail="No receipt for this escrow.")
+    return {"receipt": vault.receipt_jws, "jwks_url": _receipts.JWKS_URL if _receipts else "https://mcp.cryptovault.co.uk/.well-known/jwks.json"}
 
 
 @app.get("/escrow/{escrow_id}/nft-status")
