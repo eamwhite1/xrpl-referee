@@ -1013,31 +1013,27 @@ async def get_escrow_info(
 
 
 @mcp.tool(annotations=ToolAnnotations(
-    title="Get Escrow Receipt",
+    title="Verify Escrow Receipt",
     readOnlyHint=True,
     destructiveHint=False,
     idempotentHint=True,
     openWorldHint=True,
 ))
-async def get_escrow_receipt(
-    escrow_id: Annotated[str, Field(
-        title="Escrow ID",
-        description="The receipt code of the escrow, e.g. AT-7X9K-2MQ4.",
+async def verify_escrow_receipt(
+    receipt: Annotated[str, Field(
+        title="Receipt",
+        description="The compact JWS (header.payload.signature) from the receipt field of evaluate_escrow_work or get_escrow_info.",
     )],
 ) -> dict:
     """
-    Get the signed, portable receipt for an escrow that has a PASS or FAIL verdict.
+    Check an AgentTrust escrow receipt's signature against the key published at GET /.well-known/jwks.json.
 
-    The receipt is a compact JWS (ES256) recording the job terms (as a hash), the verdict, the gate
-    results and the XRPL escrow hashes. Keep it and verify it offline against the key set at jwks_url
-    (https://mcp.cryptovault.co.uk/.well-known/jwks.json).
-
-    Returns: receipt (the JWS string) and jwks_url. Raises not_found when there is no receipt yet.
+    Read-only. Verifies AgentTrust receipts only. Returns verified (true or false), the payload and kid on success,
+    or error and message on failure. If the receipt's payment_id is one of our vaults, matches compares the receipt
+    with the live row and lists any drift (for example a release hash that arrived after the receipt was issued).
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
-        res = await client.get(f"{REFEREE_BASE}/escrow/{escrow_id}/receipt")
-        if res.status_code == 404:
-            raise ValueError(f"not_found: No receipt for escrow {escrow_id}")
+        res = await client.post(f"{REFEREE_BASE}/receipts/verify", json={"receipt": receipt})
         if not res.is_success:
             raise RuntimeError(f"request_failed http_{res.status_code}: {res.text[:300]}")
         return res.json()

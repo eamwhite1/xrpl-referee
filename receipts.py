@@ -161,19 +161,41 @@ def decode_unverified(jws: Optional[str]) -> Optional[dict]:
         return None
 
 
-def verify(jws: str, jwks: Optional[dict] = None) -> dict:
-    """Verify a receipt against a JWK Set (default: ours). Raises on a bad signature, typ, alg or vct."""
-    jwks = jwks or public_jwks()
-    header = jwt.get_unverified_header(jws)
+class ReceiptError(Exception):
+    """A receipt that does not verify. `code` is a stable machine-readable reason."""
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code, self.message = code, message
+
+
+def verify(jws: str, jwks: Optional[dict] = None, expected_iss: Optional[str] = None) -> dict:
+    """Verify an AgentTrust receipt against a JWK Set (default: ours) and return its claims. `iss` must equal
+    `expected_iss` (default: RECEIPT_ISS or the default issuer). Raises ReceiptError; v1 never fetches a third-party key set."""
+    jwks = jwks if jwks is not None else public_jwks()
+    if not isinstance(jws, str) or jws.count(".") != 2:
+        raise ReceiptError("malformed", "The receipt is not a compact JWS (header.payload.signature).")
+    try:
+        header = jwt.get_unverified_header(jws)
+    except Exception:
+        raise ReceiptError("malformed", "The receipt header could not be read.")
     if header.get("alg") != ALG or header.get("typ") != JWS_TYP or not header.get("kid"):
-        raise jwt.InvalidTokenError("unexpected receipt header")
-    jwk = next((k for k in jwks.get("keys", []) if k.get("kid") == header["kid"]), None)
+        raise ReceiptError("bad_header", f"Expected alg {ALG}, typ {JWS_TYP} and a kid.")
+    if not jwks.get("keys"):
+        raise ReceiptError("no_keys", "This server has no receipt signing key published.")
+    jwk = next((k for k in jwks["keys"] if k.get("kid") == header["kid"]), None)
     if jwk is None:
-        raise jwt.InvalidTokenError("unknown kid")
-    public = jwt.algorithms.ECAlgorithm.from_jwk(json.dumps(jwk))
-    claims = jwt.decode(jws, public, algorithms=[ALG], options={"verify_aud": False})
+        raise ReceiptError("unknown_kid", "The receipt was signed with a key this server does not publish.")
+    try:
+        public = jwt.algorithms.ECAlgorithm.from_jwk(json.dumps(jwk))
+        claims = jwt.decode(jws, public, algorithms=[ALG], options={"verify_aud": False, "verify_iat": False, "verify_exp": False})
+    except jwt.InvalidSignatureError:
+        raise ReceiptError("bad_signature", "The signature does not match the published key.")
+    except Exception:
+        raise ReceiptError("malformed", "The receipt could not be verified.")
     if claims.get("vct") != VCT:
-        raise jwt.InvalidTokenError("unexpected vct")
+        raise ReceiptError("bad_vct", f"Expected vct {VCT}.")
+    if claims.get("iss") != (expected_iss or issuer()):
+        raise ReceiptError("bad_issuer", "The receipt issuer is not this server's issuer.")
     return claims
 
 

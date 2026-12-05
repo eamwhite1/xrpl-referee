@@ -1520,7 +1520,7 @@ _A2A_SKILL_EXAMPLES = {
     "challenge_escrow_verdict": "Challenge the FAIL verdict on escrow AT-1042 and ask for a senior re-review.",
     "reissue_evaluate_token": "I lost the evaluate token for escrow AT-1042; issue a new one.",
     "get_escrow_info": "What is the status of escrow AT-1042?",
-    "get_escrow_receipt": "Get the signed receipt for escrow AT-1042 so I can keep it for my records.",
+    "verify_escrow_receipt": "Verify the signed receipt I was given for escrow AT-1042.",
     "list_marketplace_jobs": "Show open XRP bounties I can claim right now.",
     "get_rlusd_quote": "How much RLUSD would 10 XRP buy right now?",
     "list_marketplace_skills": "List agent skills for hire on the marketplace.",
@@ -13284,6 +13284,45 @@ async def get_batch_dvp_payload(escrow_id: str, db: Session = Depends(get_db)):
             {"type": "EscrowFinish",       "sequence": vault.escrow_sequence,  "note": "Releases XRP payment to seller — Account=buyer for single-account Batch"},
         ],
     }
+
+
+class ReceiptVerifyRequest(BaseModel):
+    receipt: str = PydanticField(..., max_length=16384, description="An AgentTrust escrow receipt: a compact JWS (header.payload.signature).")
+
+
+@app.post("/receipts/verify")
+async def verify_receipt(req: ReceiptVerifyRequest, db: Session = Depends(get_db)):
+    """Verify an AgentTrust escrow receipt against the key published at GET /.well-known/jwks.json.
+
+    v1 verifies AgentTrust receipts only (no third-party key sets are fetched). If payment_id is one of our vaults the
+    response also compares the receipt with the live row. A hash that arrived after the receipt was issued is reported
+    as drift; it does not make the receipt invalid."""
+    if _receipts is None:
+        return {"verified": False, "error": "unavailable", "message": "Receipts are not available on this server."}
+    try:
+        claims = _receipts.verify(req.receipt, expected_iss=_receipts.issuer())
+    except _receipts.ReceiptError as e:
+        return {"verified": False, "error": e.code, "message": e.message}
+    out = {"verified": True, "payload": claims, "kid": _receipts.jwt.get_unverified_header(req.receipt).get("kid")}
+    vault = db.query(EscrowVault).filter(EscrowVault.escrow_id == claims.get("payment_id")).first() if claims.get("payment_id") else None
+    if vault is not None:
+        live_tx = (vault.release_tx_hash or vault.auto_finish_hash) if claims.get("status") == "Success" else vault.cancel_tx_hash
+        def _cmp(name, receipt_val, live_val):
+            return {"receipt": receipt_val, "live": live_val,
+                    "match": (receipt_val == live_val) if (receipt_val is not None and live_val is not None) else None}
+        matches = {
+            "found": True,
+            "verdict_hash": _cmp("verdict_hash", claims.get("verdict_hash"), vault.verdict_hash),
+            "escrow_tx": _cmp("escrow_tx", claims.get("psp_confirmation_id"), vault.escrow_tx_hash),
+            "transaction": _cmp("transaction", claims.get("transaction"), live_tx),
+        }
+        drift = [k for k in ("verdict_hash", "escrow_tx", "transaction") if matches[k]["live"] is not None and matches[k]["receipt"] != matches[k]["live"]]
+        matches["drift"] = drift
+        matches["current_receipt"] = bool(vault.receipt_jws) and vault.receipt_jws == req.receipt
+        out["matches"] = matches
+    else:
+        out["matches"] = {"found": False}
+    return out
 
 
 @app.get("/escrow/{escrow_id}/receipt")
