@@ -689,6 +689,8 @@ async def evaluate_escrow_work(
     a PASS sets the status to PASS_CHALLENGE_WINDOW rather than releasing immediately.
     The response includes challenge_deadline — the buyer has N hours to challenge the
     verdict before payment releases automatically.
+
+    On a PASS or FAIL the response includes receipt: a signed, portable escrow receipt (compact JWS).
     """
     async with httpx.AsyncClient(timeout=90.0) as client:
         body: dict = {
@@ -996,6 +998,7 @@ async def get_escrow_info(
         escrow_sequence, status, submission_count, attempts_remaining.
         On RELEASED escrows: release_tx_hash and explorer_url (livenet.xrpl.org link)
         for proof of payment. On CANCELLED: cancel_tx_hash and explorer_url.
+        receipt: the signed escrow receipt (compact JWS) once there is a PASS or FAIL verdict.
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.get(f"{REFEREE_BASE}/escrow/{escrow_id}")
@@ -1006,6 +1009,37 @@ async def get_escrow_info(
                 raise RuntimeError(f"request_failed http_{res.status_code}: {res.json()}")
             except Exception:
                 raise RuntimeError(f"request_failed http_{res.status_code}: {res.text}")
+        return res.json()
+
+
+@mcp.tool(annotations=ToolAnnotations(
+    title="Get Escrow Receipt",
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=True,
+))
+async def get_escrow_receipt(
+    escrow_id: Annotated[str, Field(
+        title="Escrow ID",
+        description="The receipt code of the escrow, e.g. AT-7X9K-2MQ4.",
+    )],
+) -> dict:
+    """
+    Get the signed, portable receipt for an escrow that has a PASS or FAIL verdict.
+
+    The receipt is a compact JWS (ES256) recording the job terms (as a hash), the verdict, the gate
+    results and the XRPL escrow hashes. Keep it and verify it offline against the key set at jwks_url
+    (https://mcp.cryptovault.co.uk/.well-known/jwks.json).
+
+    Returns: receipt (the JWS string) and jwks_url. Raises not_found when there is no receipt yet.
+    """
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        res = await client.get(f"{REFEREE_BASE}/escrow/{escrow_id}/receipt")
+        if res.status_code == 404:
+            raise ValueError(f"not_found: No receipt for escrow {escrow_id}")
+        if not res.is_success:
+            raise RuntimeError(f"request_failed http_{res.status_code}: {res.text[:300]}")
         return res.json()
 
 

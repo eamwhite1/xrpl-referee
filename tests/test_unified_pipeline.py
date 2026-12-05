@@ -41,16 +41,16 @@ def test_t23_domain_normalisation():
 # ---------------------------------------------------------------------------
 
 def test_t24_version():
-    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.34."""
+    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.35."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     from referee import APP_VERSION
-    assert APP_VERSION == "7.0.34", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.34"
+    assert APP_VERSION == "7.0.35", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.35"
     server_json_path = os.path.join(repo_root, "server.json")
     if os.path.exists(server_json_path):
         with open(server_json_path) as f:
             sj = json.load(f)
-        assert sj["version"] == "7.0.34", f"server.json version={sj['version']!r}, expected 7.0.34"
+        assert sj["version"] == "7.0.35", f"server.json version={sj['version']!r}, expected 7.0.35"
 
 
 # ---------------------------------------------------------------------------
@@ -3412,3 +3412,190 @@ def test_t123_the_auth_model_is_explicit_in_the_readme_the_mcp_instructions_and_
     assert "No API key or sign-up is required." in M._CORE_INSTRUCTIONS
     sj = json.loads((root / "server.json").read_text())
     assert sj["version"] == R.APP_VERSION and all("headers" not in r for r in sj["remotes"])
+
+
+# ---------------------------------------------------------------------------
+# v7.0.35 — signed, portable escrow receipts (T124-T131). The test key is generated here and never printed.
+# ---------------------------------------------------------------------------
+import receipts as RC
+
+
+@pytest.fixture
+def receipt_key(monkeypatch):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    pem = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
+    monkeypatch.setenv("RECEIPT_SIGNING_KEY", pem)
+    monkeypatch.delenv("RECEIPT_SIGNING_KID", raising=False)
+    monkeypatch.delenv("RECEIPT_ISS", raising=False)
+    RC._key_cache.clear()
+    yield
+    RC._key_cache.clear()
+
+
+def _claims(jws):
+    return RC.verify(jws)            # verifies the ES256 signature against our own published key set
+
+
+def _dvp_pass(env):
+    eid, token = seed_vault(env, network="testnet", source=None, require_ai=False, criteria=None, task="Transfer the NFT", nft_dvp=True)
+    return eid, env.client.post("/evaluate", json={"escrow_id": eid, "work": "NFT offer created", "evaluate_token": token}).json()
+
+
+def test_t124_a_receipt_is_an_es256_compact_jws_with_the_agreed_header_and_claims(receipt_key):
+    import jwt as _jwt
+    terms = {"task_description": "t", "criteria_v2": None, "require_nft_proof": False, "required_nft_issuer": None,
+             "required_domain": None, "required_vc_issuer_did": None, "nft_dvp": True, "amount_xrp": 5.0, "amount_rlusd": None,
+             "currency": "XRP", "buyer_address": "rBuyer", "worker_address": "rWorker", "network": "mainnet"}
+    jws = RC.issue_or_refresh(None, escrow_id="AT-1", terms=terms, verdict="PASS", verdict_hash="ab" * 32,
+                              gates=[{"name": "proof:nft", "result": "PASS"}], escrow_tx_hash="CD" * 32,
+                              release_hash="EF" * 32, cancel_hash=None)
+    assert jws.count(".") == 2
+    h = _jwt.get_unverified_header(jws)
+    assert (h["alg"], h["typ"], h["kid"]) == ("ES256", "escrow-receipt+jwt", "agenttrust-receipt-1")
+    c = _claims(jws)
+    assert c["vct"] == "agenttrust.escrow_receipt.1" and c["status"] == "Success" and c["iss"] == "https://mcp.cryptovault.co.uk"
+    assert c["payment_id"] == "AT-1" and c["psp_confirmation_id"] == "CD" * 32 and c["network_confirmation_id"] == c["transaction"] == "EF" * 32
+    assert c["version"] == 1 and c["network"] == "xrpl:0" and c["resourceUrl"] == "https://mcp.cryptovault.co.uk/escrow/AT-1"
+    assert c["payer"] == "rBuyer" and c["payee"] == "rWorker" and c["amount"] == "5000000" and c["asset"] == "XRP"
+    assert c["issuedAt"] == c["iat"] and c["verdict"] == "PASS" and c["verdict_hash"] == "ab" * 32
+    assert c["gates"] == [{"name": "proof:nft", "result": "PASS"}] and "error" not in c
+    assert len(c["reference"]) == 64
+    jwks = RC.public_jwks()["keys"]
+    assert len(jwks) == 1 and jwks[0]["kid"] == "agenttrust-receipt-1" and jwks[0]["alg"] == "ES256" and "d" not in jwks[0]
+    tampered = jws[:-4] + ("AAAA" if not jws.endswith("AAAA") else "BBBB")
+    with pytest.raises(Exception):
+        RC.verify(tampered)
+
+
+def test_t124_testnet_rlusd_and_fail_claims(receipt_key):
+    terms = {"currency": "RLUSD", "amount_rlusd": 12.5, "network": "testnet", "buyer_address": "rB", "worker_address": "rW"}
+    c = _claims(RC.sign(RC.build_claims(escrow_id="TN-1", terms=terms, verdict="FAIL", verdict_hash="aa" * 32, gates=[],
+                                        escrow_tx_hash=None, release_hash=None, cancel_hash="99" * 32)))
+    assert c["network"] == "xrpl:1" and c["amount"] == "12.5" and c["asset"] == "RLUSD"
+    assert c["status"] == "Error" and c["error"] == "verdict_fail" and c["error_description"]
+    assert c["network_confirmation_id"] == c["transaction"] == "99" * 32 and "psp_confirmation_id" not in c
+
+
+def test_t125_reference_hashes_only_the_job_terms(receipt_key):
+    base = {"task_description": "t", "amount_xrp": 1.0, "currency": "XRP", "buyer_address": "rB", "worker_address": "rW", "network": "testnet"}
+    ref = RC.canonical_reference(base)
+    assert ref == RC.canonical_reference({**base, "buyer_email": "a@b.c", "callback_url": "https://x/?t=1", "evaluate_token": "tok"})
+    assert ref != RC.canonical_reference({**base, "amount_xrp": 2.0})
+    assert ref == RC.canonical_reference(dict(reversed(list(base.items()))))                         # key order does not matter
+    import hashlib as _h
+    expected = {f: base.get(f) for f in RC.TERMS_FIELDS}
+    assert ref == _h.sha256(json.dumps(expected, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def test_t126_a_dvp_pass_carries_a_receipt_on_evaluate_get_escrow_and_the_receipt_route(env, receipt_key):
+    eid, b = _dvp_pass(env)
+    assert b["verdict"] == "PASS" and isinstance(b["receipt"], str)
+    c = _claims(b["receipt"])
+    v = vault(env, eid)
+    assert c["status"] == "Success" and c["payment_id"] == eid and c["network"] == "xrpl:1"
+    assert c["psp_confirmation_id"] == "CD" * 32 and "network_confirmation_id" not in c and "transaction" not in c    # not released yet
+    assert c["payer"] == v.buyer_address and c["payee"] == "rWorker1" and c["amount"] == "5000000" and c["asset"] == "XRP"
+    import hashlib as _h
+    assert c["verdict_hash"] == _h.sha256(json.dumps(b["verdict_detail"], sort_keys=True).encode()).hexdigest()
+    info = env.client.get(f"/escrow/{eid}").json()
+    assert info["receipt"] == b["receipt"] == v.receipt_jws
+    r = env.client.get(f"/escrow/{eid}/receipt")
+    assert r.status_code == 200 and r.json() == {"receipt": b["receipt"], "jwks_url": "https://mcp.cryptovault.co.uk/.well-known/jwks.json"}
+    jw = env.client.get("/.well-known/jwks.json").json()
+    assert jw["keys"][0]["kid"] == "agenttrust-receipt-1" and "d" not in jw["keys"][0]
+    assert RC.verify(b["receipt"], jw)["payment_id"] == eid                                         # offline verify with the published key set
+
+
+def test_t126_issuing_again_with_the_same_verdict_and_hashes_returns_the_stored_receipt_unchanged(env, receipt_key):
+    eid, b = _dvp_pass(env)
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        again = R.issue_vault_receipt(v, "PASS", _claims(b["receipt"])["verdict_hash"], [])
+        assert again == b["receipt"]                                                               # stable iat, same signature input
+        assert R.issue_vault_receipt(v, "INCONCLUSIVE", "x", []) == b["receipt"]                    # no new receipt for a non-verdict
+        assert R.issue_vault_receipt(v, "HELD", "x", []) == b["receipt"]
+
+
+def test_t127_a_code_gate_fail_gets_an_error_receipt_without_reasoning_or_submission_text(env, receipt_key):
+    eid, tok = seed_vault(env, source="api", require_ai=True)
+    b = _eval(env, eid, tok, "SECRET-SUBMISSION-TEXT-hello").json()
+    assert b["verdict"] == "FAIL" and b["status"] == "rejected" and isinstance(b["receipt"], str)
+    c = _claims(b["receipt"])
+    assert c["status"] == "Error" and c["verdict"] == "FAIL" and c["error"] == "verdict_fail" and "network_confirmation_id" not in c
+    assert c["gates"] and all(set(g) == {"name", "result"} for g in c["gates"]) and any(g["result"] == "FAIL" for g in c["gates"])
+    raw = json.dumps(c)
+    assert "SECRET-SUBMISSION-TEXT" not in raw and b["verdict_detail"]["details"] not in raw
+    assert env.client.get(f"/escrow/{eid}").json()["receipt"] == b["receipt"]
+
+
+def test_t128_the_receipt_is_refreshed_when_the_release_hash_or_a_cancel_hash_appears_and_keeps_its_iat(env, receipt_key):
+    eid, b = _dvp_pass(env)
+    first = _claims(b["receipt"])
+    with env.SL() as d:                                                                              # what the auto-finish path does
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        v.status, v.auto_finish_hash, v.release_tx_hash = "RELEASED", "EF" * 32, "EF" * 32
+        d.commit()
+    later = vault(env, eid).receipt_jws
+    c = _claims(later)
+    assert later != b["receipt"] and c["iat"] == first["iat"] and c["issuedAt"] == first["iat"]
+    assert c["status"] == "Success" and c["network_confirmation_id"] == c["transaction"] == "EF" * 32
+    assert env.client.get(f"/escrow/{eid}/receipt").json()["receipt"] == later
+    # a PASS that was cancelled instead of released
+    eid2, b2 = _dvp_pass(env)
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid2).first()
+        v.status, v.cancel_tx_hash = "CANCELLED", "99" * 32
+        d.commit()
+    c2 = _claims(vault(env, eid2).receipt_jws)
+    assert c2["status"] == "Error" and c2["error"] == "escrow_cancelled" and c2["network_confirmation_id"] == "99" * 32
+    assert c2["iat"] == _claims(b2["receipt"])["iat"]
+
+
+def test_t128_a_challenge_that_overturns_the_pass_refreshes_the_receipt_to_a_fail(env, receipt_key):
+    eid, b = _dvp_pass(env)
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        v.challenge_outcome, v.challenge_verdict_hash = "PASS_OVERTURNED", "77" * 32
+        d.commit()
+    c = _claims(vault(env, eid).receipt_jws)
+    assert c["verdict"] == "FAIL" and c["status"] == "Error" and c["error"] == "challenge_overturned" and c["verdict_hash"] == "77" * 32
+    assert c["iat"] == _claims(b["receipt"])["iat"]
+
+
+def test_t129_with_no_signing_key_everything_still_works_and_there_is_simply_no_receipt(env, monkeypatch):
+    monkeypatch.delenv("RECEIPT_SIGNING_KEY", raising=False)
+    RC._key_cache.clear()
+    eid, b = _dvp_pass(env)
+    assert b["verdict"] == "PASS" and b["status"] == "pass_awaiting_nft" and b["receipt"] is None
+    info = env.client.get(f"/escrow/{eid}")
+    assert info.status_code == 200 and info.json()["receipt"] is None
+    assert env.client.get(f"/escrow/{eid}/receipt").status_code == 404
+    assert env.client.get("/.well-known/jwks.json").json() == {"keys": []}
+    monkeypatch.setenv("RECEIPT_SIGNING_KEY", "not a pem")                                          # an unusable key behaves the same
+    RC._key_cache.clear()
+    eid2, b2 = _dvp_pass(env)
+    assert b2["verdict"] == "PASS" and b2["receipt"] is None
+    assert env.client.get("/health").status_code == 200
+
+
+def test_t130_a_receipt_holds_no_secrets_and_only_the_agreed_claims(env, receipt_key):
+    eid, b = _dvp_pass(env)
+    c = _claims(b["receipt"])
+    allowed = {"vct", "status", "iss", "iat", "reference", "payment_id", "psp_confirmation_id", "network_confirmation_id", "error",
+               "error_description", "version", "network", "resourceUrl", "payer", "issuedAt", "transaction", "verdict",
+               "verdict_hash", "gates", "payee", "amount", "asset"}
+    assert set(c) <= allowed
+    raw = b["receipt"] + json.dumps(c)
+    assert "A0228020" not in raw and "A0258020" not in raw                                           # fulfillment / condition blobs
+    with env.SL() as d:
+        token_hash = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first().evaluate_token_hash
+    assert token_hash not in raw and "RECEIPT_SIGNING_KEY" not in raw and "BEGIN" not in raw
+
+
+def test_t131_the_mcp_server_exposes_get_escrow_receipt_and_the_tool_count_matches(env):
+    import mcp_server as M
+    names = {t.name for t in asyncio.run(M.mcp.list_tools())}
+    assert "get_escrow_receipt" in names and len(names) == R.TOOL_COUNT == 52
+    assert json.loads((__import__("pathlib").Path(R.__file__).parent / "server.json").read_text())["description"].count("52 tools") == 1

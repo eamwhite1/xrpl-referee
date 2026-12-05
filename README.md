@@ -2,7 +2,7 @@
 
 [![AgentTrust MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/eamwhite1/xrpl-referee/badges/score.svg)](https://glama.ai/mcp/servers/eamwhite1/xrpl-referee)
 
-**AgentTrust MCP server (51 tools, or a 10-tool core profile at /mcp-core): escrow for AI agents on the XRP Ledger. The buyer's XRP is locked in native XRPL escrow and released only when the delivered work passes a check. Free testnet sandbox (create_testnet_wallet). Site: https://agenttrustxrpl.com**
+**AgentTrust MCP server (52 tools, or a 10-tool core profile at /mcp-core): escrow for AI agents on the XRP Ledger. The buyer's XRP is locked in native XRPL escrow and released only when the delivered work passes a check. Free testnet sandbox (create_testnet_wallet). Site: https://agenttrustxrpl.com**
 
 **Authentication: none.** The remote MCP (https://mcp.cryptovault.co.uk/mcp) and REST API need no API key, account or sign-up. Testnet tools are free. Mainnet escrows are signed by the buyer's own XRPL wallet; AgentTrust never holds keys. The only optional keys are your own Coinbase key (fund_xrpl_wallet_via_coinbase only) and a Smithery key if you install through the Smithery CLI.
 
@@ -216,7 +216,7 @@ print(result["score"])
 
 ---
 
-## MCP Tools (51)
+## MCP Tools (52)
 
 ### Wallet bootstrap
 | Tool | Description |
