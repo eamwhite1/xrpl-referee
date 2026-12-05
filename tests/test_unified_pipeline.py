@@ -3415,7 +3415,7 @@ def test_t123_the_auth_model_is_explicit_in_the_readme_the_mcp_instructions_and_
 
 
 # ---------------------------------------------------------------------------
-# v7.0.35 — signed, portable escrow receipts (T124-T131). The test key is generated here and never printed.
+# v7.0.35: signed, portable escrow receipts (T124-T131). The test key is generated here and never printed.
 # ---------------------------------------------------------------------------
 import receipts as RC
 
