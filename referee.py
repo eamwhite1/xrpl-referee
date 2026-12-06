@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.35"
+APP_VERSION = "7.0.36"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -4334,7 +4334,8 @@ def refresh_vault_receipt(vault) -> None:
             return
         old = _receipts.decode_unverified(vault.receipt_jws) or {}
         if old.get("verdict") in ("PASS", "FAIL"):
-            issue_vault_receipt(vault, old["verdict"], old.get("verdict_hash"),
+            kept = old.get("verdict_hash") if (vault.verdict_hash or getattr(vault, "challenge_verdict_hash", None)) else None   # 7.0.35 receipts on AI-off vaults carried a computed hash
+            issue_vault_receipt(vault, old["verdict"], kept,
                                 [{"name": g.get("name"), "result": g.get("result")} for g in old.get("gates", [])])
     except Exception as e:
         logger.warning(f"Receipt refresh skipped: {type(e).__name__}")
@@ -12513,7 +12514,7 @@ async def _evaluate_work_inner(req: AuditRequest, request: Request, db: Session)
         vault.verdict_hash = vh
     issue_vault_receipt(
         vault, verdict_dict.get("verdict"),
-        vault.verdict_hash or hashlib.sha256(json.dumps(verdict_dict, sort_keys=True).encode()).hexdigest(),
+        vault.verdict_hash,                       # None on AI-off vaults (the column is only set when the AI ran): the claim is then omitted
         [{"name": r.get("criterion_id"), "result": r.get("verdict")} for r in (_resp_criteria or [])])
     db.commit()
 
