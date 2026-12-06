@@ -1,6 +1,6 @@
 # Signed escrow receipts
 
-Status: unreleased until deployed, and off until the operator sets a signing key. Until then evaluate responses carry no `receipt`.
+Status: live on v7.0.35 (commit 996ee47). Signing is off until the operator sets a signing key; until then evaluate responses carry no `receipt`.
 
 ## What a receipt proves
 
@@ -41,7 +41,7 @@ A receipt never contains a fulfillment, evaluate token, seed, key, email, submis
 
 ## How to verify
 
-1. Offline: fetch `GET /.well-known/jwks.json` (an RFC 7517 key set; `{"keys":[]}` when signing is off), pick the key whose `kid` matches the JWS header, and verify the ES256 signature with any JWS library. Check `iss` yourself.
+1. Offline: fetch `GET /.well-known/jwks.json` (an RFC 7517 key set; `{"keys":[]}` when signing is off), pick the key whose `kid` matches the JWS header, and verify the ES256 signature with any JWS library. Check `iss` yourself. A zero-dependency Node 18+ example is in `examples/receipt-verifier/`.
 2. Online: `POST /receipts/verify` with `{"receipt": "<compact JWS>"}`. It returns `{verified: true, payload, kid, matches}` or `{verified: false, error, message}`. `error` is one of `malformed`, `bad_header`, `no_keys`, `unknown_kid`, `bad_signature`, `bad_issuer`, `bad_vct`. `matches` compares `verdict_hash`, `escrow_tx` and `transaction` with the live vault and lists `drift`. A release hash that arrived after the receipt was issued is reported as drift and does not fail verification. Version 1 verifies AgentTrust receipts only and never fetches a third-party key set.
 3. MCP: the `verify_escrow_receipt` tool (full server only, read-only) calls the same endpoint.
 
