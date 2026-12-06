@@ -41,16 +41,16 @@ def test_t23_domain_normalisation():
 # ---------------------------------------------------------------------------
 
 def test_t24_version():
-    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.36."""
+    """T24: APP_VERSION in referee.py matches server.json and equals 7.0.37."""
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     from referee import APP_VERSION
-    assert APP_VERSION == "7.0.36", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.36"
+    assert APP_VERSION == "7.0.37", f"referee.py APP_VERSION={APP_VERSION!r}, expected 7.0.37"
     server_json_path = os.path.join(repo_root, "server.json")
     if os.path.exists(server_json_path):
         with open(server_json_path) as f:
             sj = json.load(f)
-        assert sj["version"] == "7.0.36", f"server.json version={sj['version']!r}, expected 7.0.36"
+        assert sj["version"] == "7.0.37", f"server.json version={sj['version']!r}, expected 7.0.37"
 
 
 # ---------------------------------------------------------------------------
@@ -3413,3 +3413,53 @@ def test_t122b_the_auth_model_is_explicit_in_the_readme_the_mcp_instructions_and
     sj = json.loads((root / "server.json").read_text())
     assert sj["version"] == R.APP_VERSION and all("headers" not in r for r in sj["remotes"])
 
+
+
+# ---------------------------------------------------------------------------
+# v7.0.37: /stats/testnet honours the live INTERNAL_WALLETS list (T134)
+# ---------------------------------------------------------------------------
+def _outside_vault(env, buyer, worker="rOutsideWorker1", status="RELEASED"):
+    eid, _ = seed_vault(env, network="testnet", source="api", status=status)
+    with env.SL() as d:
+        v = d.query(R.EscrowVault).filter(R.EscrowVault.escrow_id == eid).first()
+        v.is_internal, v.buyer_address, v.worker_address = False, buyer, worker           # both created before the env list was set
+        d.commit()
+    return eid
+
+
+def test_t134_stats_testnet_does_not_count_a_vault_whose_wallet_is_on_the_live_internal_list(env, monkeypatch):
+    ours, theirs = "rOurRetestBuyer" + secrets.token_hex(4), "rOutsideBuyer" + secrets.token_hex(4)
+    _outside_vault(env, ours)
+    _outside_vault(env, theirs)
+    monkeypatch.setattr(R, "_INTERNAL_WALLETS", set())                                      # env unset: both look outside, as today
+    s = env.client.get("/stats/testnet?days=2").json()
+    assert (s["tn_vaults_total"], s["tn_vaults_outside"], s["outside_buyer_wallets"], s["outside_wallets_reached_pass"]) == (2, 2, 2, 2)
+    monkeypatch.setattr(R, "_INTERNAL_WALLETS", {ours})                                     # only one buyer is on the list
+    s = env.client.get("/stats/testnet?days=2").json()
+    assert s["tn_vaults_total"] == 2                                                        # the total is untouched
+    assert s["tn_vaults_outside"] == 1 and s["outside_buyer_wallets"] == 1 and s["outside_wallets_reached_pass"] == 1
+    assert sum(d["outside_vaults"] for d in s["by_day"]) == 1 and sum(d["vaults"] for d in s["by_day"]) == 2
+    assert s["outside_try_sessions"] == 0 and s["outside_demo_runs"] == 0
+    with env.SL() as d:                                                                     # is_internal rows are not changed
+        assert {bool(v.is_internal) for v in d.query(R.EscrowVault).all()} == {False}
+
+
+def test_t134_a_worker_on_the_list_also_counts_as_internal_and_a_null_worker_does_not_hide_a_vault(env, monkeypatch):
+    buyer, ours_worker = "rOutsideBuyer" + secrets.token_hex(4), "rOurRetestWorker" + secrets.token_hex(4)
+    _outside_vault(env, buyer, worker=ours_worker, status="LOCKED")
+    _outside_vault(env, "rOtherBuyer" + secrets.token_hex(4), worker=None, status="RELEASED")
+    monkeypatch.setattr(R, "_INTERNAL_WALLETS", {ours_worker})
+    s = env.client.get("/stats/testnet?days=2").json()
+    assert s["tn_vaults_outside"] == 1 and s["outside_wallets_reached_pass"] == 1
+
+
+def test_t135_llms_txt_says_receipts_are_live_and_names_the_verify_paths():
+    import pathlib
+    txt = (pathlib.Path(R.__file__).parent / "llms.txt").read_text()
+    assert "unreleased until deployed" not in txt
+    line = next(l for l in txt.splitlines() if l.startswith("- Signed escrow receipts"))
+    for needle in ("live on v7.0.35 and later", "https://mcp.cryptovault.co.uk/.well-known/jwks.json", "POST /receipts/verify",
+                   "verify_escrow_receipt", "examples/receipt-verifier/", "docs/signed-receipts.md",
+                   "https://dev.to/eamwhite1/your-agent-got-paid-heres-a-receipt-anyone-can-check-offline-5044"):
+        assert needle in line, needle
+    assert chr(8212) not in line

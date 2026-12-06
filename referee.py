@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.36"
+APP_VERSION = "7.0.37"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -57,7 +57,7 @@ from xrpl.utils import xrp_to_drops
 # XUMM SDK removed — using direct HTTP calls instead (no dependency conflict)
 
 # Database Imports
-from sqlalchemy import event, inspect as sa_inspect
+from sqlalchemy import event, inspect as sa_inspect, bindparam
 from sqlalchemy import create_engine, Column, Integer, String, Float, DateTime, Boolean, Text, text, or_, Numeric, BigInteger
 from sqlalchemy.dialects.postgresql import JSONB, ARRAY
 from sqlalchemy.exc import OperationalError as SAOperationalError, InterfaceError as SAInterfaceError, DBAPIError as SADBAPIError
@@ -19024,29 +19024,36 @@ async def stats_testnet(days: int = 1, db: Session = Depends(get_db)):
     """A8: DB-backed testnet stats."""
     try:
         cutoff = datetime.now(timezone.utc) - timedelta(days=max(1, min(days, 90)))
-        _rows = db.execute(text("""
+        # "Outside" = not tagged internal at create time AND neither wallet is in the live INTERNAL_WALLETS list, so
+        # vaults made before the env was set (or while it was unset) still drop out. Empty or unset list: unchanged.
+        _iw = sorted(_INTERNAL_WALLETS)
+        _outside = ("is_internal = FALSE AND COALESCE(buyer_address, '') NOT IN :iw AND COALESCE(worker_address, '') NOT IN :iw"
+                    if _iw else "is_internal = FALSE")
+        _params = {"cutoff": cutoff, **({"iw": _iw} if _iw else {})}
+        _bp = [bindparam("iw", expanding=True)] if _iw else []
+        _rows = db.execute(text(f"""
             SELECT
                 COUNT(*) FILTER (WHERE network='testnet') AS tn_vaults_total,
-                COUNT(*) FILTER (WHERE network='testnet' AND is_internal = FALSE) AS tn_vaults_outside,
-                COUNT(DISTINCT buyer_address) FILTER (WHERE network='testnet' AND is_internal = FALSE) AS outside_buyer_wallets,
-                COUNT(DISTINCT buyer_address) FILTER (WHERE network='testnet' AND is_internal = FALSE AND status='RELEASED') AS outside_wallets_reached_pass,
-                COUNT(*) FILTER (WHERE network='testnet' AND is_internal = FALSE AND source='demo') AS outside_demo_runs,
-                COUNT(*) FILTER (WHERE network='testnet' AND is_internal = FALSE AND source='try') AS outside_try_sessions
+                COUNT(*) FILTER (WHERE network='testnet' AND {_outside}) AS tn_vaults_outside,
+                COUNT(DISTINCT buyer_address) FILTER (WHERE network='testnet' AND {_outside}) AS outside_buyer_wallets,
+                COUNT(DISTINCT buyer_address) FILTER (WHERE network='testnet' AND {_outside} AND status='RELEASED') AS outside_wallets_reached_pass,
+                COUNT(*) FILTER (WHERE network='testnet' AND {_outside} AND source='demo') AS outside_demo_runs,
+                COUNT(*) FILTER (WHERE network='testnet' AND {_outside} AND source='try') AS outside_try_sessions
             FROM escrow_vault
             WHERE created_at >= :cutoff
-        """), {"cutoff": cutoff}).fetchone()
+        """).bindparams(*_bp), _params).fetchone()
 
-        by_day_rows = db.execute(text("""
+        by_day_rows = db.execute(text(f"""
             SELECT
                 DATE(created_at) AS date,
                 COUNT(*) FILTER (WHERE network='testnet') AS vaults,
-                COUNT(*) FILTER (WHERE network='testnet' AND is_internal=FALSE) AS outside_vaults,
+                COUNT(*) FILTER (WHERE network='testnet' AND {_outside}) AS outside_vaults,
                 COUNT(*) FILTER (WHERE network='testnet' AND status='RELEASED') AS passes
             FROM escrow_vault
             WHERE created_at >= :cutoff
             GROUP BY DATE(created_at)
             ORDER BY date DESC
-        """), {"cutoff": cutoff}).fetchall()
+        """).bindparams(*_bp), _params).fetchall()
 
         return {
             "tn_vaults_total":               _rows[0] if _rows else 0,
