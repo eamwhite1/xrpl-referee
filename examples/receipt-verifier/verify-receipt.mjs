@@ -29,6 +29,7 @@ const ok = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, b
 
 const pick = ["vct", "status", "verdict", "payment_id", "network", "payer", "psp_confirmation_id", "network_confirmation_id", "reference", "error"];
 console.log(ok ? "VALID signature from " + (claims.iss || "?") + " (kid " + header.kid + ")" : "INVALID signature");
+if (!ok) process.exit(1);   // never print claims that did not verify
 for (const k of pick) if (claims[k] !== undefined) console.log("  " + k + ": " + (typeof claims[k] === "object" ? JSON.stringify(claims[k]) : claims[k]));
 if (claims.iat) console.log("  issued: " + new Date(claims.iat * 1000).toISOString());
 console.log("Note: a valid signature proves AgentTrust issued these claims. It does not prove the escrow still exists; POST /receipts/verify checks live drift.");

@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.35"
+APP_VERSION = "7.0.37"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -57,7 +57,7 @@ from xrpl.utils import xrp_to_drops
 # XUMM SDK removed — using direct HTTP calls instead (no dependency conflict)
 
 # Database Imports
-from sqlalchemy import event, inspect as sa_inspect
+from sqlalchemy import event, inspect as sa_inspect, bindparam
 from sqlalchemy import create_engine, Column, Integer, String, Float, DateTime, Boolean, Text, text, or_, Numeric, BigInteger
 from sqlalchemy.dialects.postgresql import JSONB, ARRAY
 from sqlalchemy.exc import OperationalError as SAOperationalError, InterfaceError as SAInterfaceError, DBAPIError as SADBAPIError
@@ -4334,7 +4334,8 @@ def refresh_vault_receipt(vault) -> None:
             return
         old = _receipts.decode_unverified(vault.receipt_jws) or {}
         if old.get("verdict") in ("PASS", "FAIL"):
-            issue_vault_receipt(vault, old["verdict"], old.get("verdict_hash"),
+            kept = old.get("verdict_hash") if (vault.verdict_hash or getattr(vault, "challenge_verdict_hash", None)) else None   # 7.0.35 receipts on AI-off vaults carried a computed hash
+            issue_vault_receipt(vault, old["verdict"], kept,
                                 [{"name": g.get("name"), "result": g.get("result")} for g in old.get("gates", [])])
     except Exception as e:
         logger.warning(f"Receipt refresh skipped: {type(e).__name__}")
@@ -12513,7 +12514,7 @@ async def _evaluate_work_inner(req: AuditRequest, request: Request, db: Session)
         vault.verdict_hash = vh
     issue_vault_receipt(
         vault, verdict_dict.get("verdict"),
-        vault.verdict_hash or hashlib.sha256(json.dumps(verdict_dict, sort_keys=True).encode()).hexdigest(),
+        vault.verdict_hash,                       # None on AI-off vaults (the column is only set when the AI ran): the claim is then omitted
         [{"name": r.get("criterion_id"), "result": r.get("verdict")} for r in (_resp_criteria or [])])
     db.commit()
 
@@ -19023,29 +19024,36 @@ async def stats_testnet(days: int = 1, db: Session = Depends(get_db)):
     """A8: DB-backed testnet stats."""
     try:
         cutoff = datetime.now(timezone.utc) - timedelta(days=max(1, min(days, 90)))
-        _rows = db.execute(text("""
+        # "Outside" = not tagged internal at create time AND neither wallet is in the live INTERNAL_WALLETS list, so
+        # vaults made before the env was set (or while it was unset) still drop out. Empty or unset list: unchanged.
+        _iw = sorted(_INTERNAL_WALLETS)
+        _outside = ("is_internal = FALSE AND COALESCE(buyer_address, '') NOT IN :iw AND COALESCE(worker_address, '') NOT IN :iw"
+                    if _iw else "is_internal = FALSE")
+        _params = {"cutoff": cutoff, **({"iw": _iw} if _iw else {})}
+        _bp = [bindparam("iw", expanding=True)] if _iw else []
+        _rows = db.execute(text(f"""
             SELECT
                 COUNT(*) FILTER (WHERE network='testnet') AS tn_vaults_total,
-                COUNT(*) FILTER (WHERE network='testnet' AND is_internal = FALSE) AS tn_vaults_outside,
-                COUNT(DISTINCT buyer_address) FILTER (WHERE network='testnet' AND is_internal = FALSE) AS outside_buyer_wallets,
-                COUNT(DISTINCT buyer_address) FILTER (WHERE network='testnet' AND is_internal = FALSE AND status='RELEASED') AS outside_wallets_reached_pass,
-                COUNT(*) FILTER (WHERE network='testnet' AND is_internal = FALSE AND source='demo') AS outside_demo_runs,
-                COUNT(*) FILTER (WHERE network='testnet' AND is_internal = FALSE AND source='try') AS outside_try_sessions
+                COUNT(*) FILTER (WHERE network='testnet' AND {_outside}) AS tn_vaults_outside,
+                COUNT(DISTINCT buyer_address) FILTER (WHERE network='testnet' AND {_outside}) AS outside_buyer_wallets,
+                COUNT(DISTINCT buyer_address) FILTER (WHERE network='testnet' AND {_outside} AND status='RELEASED') AS outside_wallets_reached_pass,
+                COUNT(*) FILTER (WHERE network='testnet' AND {_outside} AND source='demo') AS outside_demo_runs,
+                COUNT(*) FILTER (WHERE network='testnet' AND {_outside} AND source='try') AS outside_try_sessions
             FROM escrow_vault
             WHERE created_at >= :cutoff
-        """), {"cutoff": cutoff}).fetchone()
+        """).bindparams(*_bp), _params).fetchone()
 
-        by_day_rows = db.execute(text("""
+        by_day_rows = db.execute(text(f"""
             SELECT
                 DATE(created_at) AS date,
                 COUNT(*) FILTER (WHERE network='testnet') AS vaults,
-                COUNT(*) FILTER (WHERE network='testnet' AND is_internal=FALSE) AS outside_vaults,
+                COUNT(*) FILTER (WHERE network='testnet' AND {_outside}) AS outside_vaults,
                 COUNT(*) FILTER (WHERE network='testnet' AND status='RELEASED') AS passes
             FROM escrow_vault
             WHERE created_at >= :cutoff
             GROUP BY DATE(created_at)
             ORDER BY date DESC
-        """), {"cutoff": cutoff}).fetchall()
+        """).bindparams(*_bp), _params).fetchall()
 
         return {
             "tn_vaults_total":               _rows[0] if _rows else 0,

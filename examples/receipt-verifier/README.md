@@ -32,7 +32,7 @@ node verify-receipt.mjs receipt.json jwks.json
 
 Exit codes: `0` signature valid, `1` invalid, `2` usage or input error.
 
-A FAIL receipt with a valid signature still exits `0`. The printed claims will show `status: Error` and an `error` such as `verdict_fail`. Changing one character of the signature should print `INVALID signature` and exit `1`.
+A FAIL receipt with a valid signature still exits `0`. The printed claims will show `status: Error` and an `error` such as `verdict_fail`. Changing one character of the signature prints `INVALID signature` (no claims) and exits `1`.
 
 ## Docs
 

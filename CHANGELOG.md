@@ -6,6 +6,19 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.37] - 2026-12-06
+### Fixed
+- `llms.txt` still described signed receipts as unreleased. It now says they are live on v7.0.35 and later and names the key set (`/.well-known/jwks.json`), `POST /receipts/verify`, the MCP tool `verify_escrow_receipt`, the offline checker path `examples/receipt-verifier/` and the docs (T135)
+- `/stats/testnet` counted AgentTrust's own retest wallets as outside users when `INTERNAL_WALLETS` was unset at vault creation, because it only read the stored `is_internal` flag. A testnet vault is now outside only when `is_internal` is false and neither its buyer nor its worker is in the live `INTERNAL_WALLETS` list; this applies to every outside count including `by_day.outside_vaults`, leaves `tn_vaults_total` and the stored rows alone, and is unchanged when the list is empty (T134)
+
+---
+
+## [7.0.36] - 2026-12-05
+### Fixed
+- A receipt for an AI-off vault no longer carries a `verdict_hash` claim: the vault stores none (the column is only set when the AI ran or a code gate failed), so `POST /receipts/verify` showed `matches.verdict_hash` as `{receipt: <hash>, live: null}`. It now shows `{receipt: null, live: null, match: null}` with no drift. The stored hash, the on-chain verdict memo and the public vault fields are unchanged; AI-judged and code-gate FAIL receipts still carry and match their stored hash (T133)
+
+---
+
 ## [7.0.35] - 2026-12-05
 ### Added
 - Signed, portable escrow receipts (receipts.py): a compact JWS (ES256, typ `escrow-receipt+jwt`, kid `agenttrust-receipt-1`) recording the job terms as a hash (`reference`), the verdict, `verdict_hash`, the gate results (names and results only), payer, payee, amount, asset and the XRPL escrow hashes, with AP2-style and x402-style field names. It is not a full AP2 Payment Receipt and not an x402 offer-receipt. See docs/signed-receipts.md (T123, T131)
