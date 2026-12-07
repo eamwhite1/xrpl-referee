@@ -262,7 +262,7 @@ async def audit_task(
 @mcp.tool(annotations=ToolAnnotations(
     title="Create Escrow Vault",
     readOnlyHint=False,
-    destructiveHint=True,
+    destructiveHint=False,
     idempotentHint=False,
     openWorldHint=True,
 ))
@@ -820,6 +820,8 @@ async def prepare_challenge_escrow(
     )],
 ) -> dict:
     """
+    Never signs, holds keys or moves funds: returns an unsigned XRPL transaction for the caller's own wallet to sign.
+
     Step 1 of the challenge flow: get a fee quote and unsigned EscrowCreate transaction.
 
     The challenge fee (~$1.00 USD in XRP) is held as a crypto-condition escrow
@@ -2288,7 +2290,7 @@ async def read_job_messages(
 
 @mcp.tool(annotations=ToolAnnotations(
     title="Verify Wallet Domain",
-    readOnlyHint=False,
+    readOnlyHint=True,
     destructiveHint=False,
     idempotentHint=True,
     openWorldHint=True,
@@ -2461,6 +2463,8 @@ async def prepare_escrow(
     )] = "mainnet",
 ) -> dict:
     """
+    Never signs, holds keys or moves funds: returns an unsigned XRPL transaction for the caller's own wallet to sign.
+
     Build a ready-to-sign XRPL EscrowCreate transaction — no XRPL library required.
     Free to try: pass network='testnet' (see create_testnet_wallet / try_testnet_demo).
 
@@ -2614,6 +2618,8 @@ async def hire_and_pay(
     )] = "mainnet",
 ) -> dict:
     """
+    Never signs, holds keys or moves funds: returns an unsigned XRPL transaction for the caller's own wallet to sign.
+
     One-call shortcut to register an escrow vault AND get the ready-to-sign transaction.
     Free to try: pass network='testnet' (see create_testnet_wallet / try_testnet_demo).
 
@@ -2781,6 +2787,8 @@ async def hire_and_pay(
 ))
 async def submit_escrow_transaction(escrow_id: str, tx_blob: str) -> dict:
     """
+    Relays a transaction the caller already signed locally. This call receives only the signed blob, never a private key.
+
     Submit a locally-signed EscrowCreate transaction blob and activate the vault
     in one step — no separate confirm call needed.
     Free to try: pass network='testnet' (see create_testnet_wallet / try_testnet_demo).
@@ -3996,8 +4004,8 @@ _CORE_DESCRIPTIONS = {
     "get_fees": "Live fee schedule (audit fee, premium consensus fee, limits). Call before any paid action; amounts follow the XRP price.",
     "get_wallet_setup_guide": "How to generate and store an XRPL wallet safely. The seed stays on your machine.",
     "assess_counterparty_and_job": "Pre-flight check before locking funds: trust score, sanctions screening and job risk for the worker and amount. Returns proceed=true or false; stop if false.",
-    "hire_and_pay": "Lock XRP in XRPL escrow for a worker and get the EscrowCreate transaction to sign. Use network='testnet' to try it free. Sign the returned transaction, then call submit_escrow_transaction. Advanced options (NFT, domain and credential proof gates, callbacks, challenge windows) are on the full server at /mcp.",
-    "submit_escrow_transaction": "Submit your signed EscrowCreate (tx_blob) so the escrow becomes active.",
+    "hire_and_pay": "Never signs, holds keys or moves funds: returns an unsigned XRPL transaction for the caller's own wallet to sign. Lock XRP in XRPL escrow for a worker. Use network='testnet' to try it free. Sign the returned transaction, then call submit_escrow_transaction. Advanced options (NFT, domain and credential proof gates, callbacks, challenge windows) are on the full server at /mcp.",
+    "submit_escrow_transaction": "Relays a transaction the caller already signed locally. This call receives only the signed blob, never a private key. Submit your signed EscrowCreate (tx_blob) so the escrow becomes active.",
     "evaluate_escrow_work": "Submit the work for an escrow. Code checks run first, then the AI referee if the vault uses one. PASS releases the payment automatically; FAIL returns the reasons and uses one of the worker's attempts (3 by default). Needs the evaluate_token returned by hire_and_pay.",
     "get_escrow_info": "Look up an escrow's status, release transaction and verdict by escrow_id.",
     "get_wallet_trust_score": "Trust score for an XRPL wallet from on-chain history, wallet verification and sanctions screening.",

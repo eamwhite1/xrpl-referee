@@ -6,6 +6,13 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.38] - 2026-12-07
+### Fixed
+- MCP tools/list annotations now match behaviour: `verify_wallet_domain` is `readOnlyHint=True` (it reads the ledger and the toml and writes nothing), and `create_escrow_vault` is `destructiveHint=False` (it creates a vault record and moves no funds). `batch_wallet_trust_scores` stays not read-only and not idempotent because a mainnet call consumes a single-use fee hash and writes a payment log row. `submit_escrow_transaction`, `evaluate_escrow_work` and `fund_xrpl_wallet_via_coinbase` stay `destructiveHint=True` (T136)
+- Descriptions now open with a plain money-safety sentence: `hire_and_pay`, `prepare_escrow` and `prepare_challenge_escrow` say they never sign, hold keys or move funds and return an unsigned transaction for the caller's own wallet to sign; `submit_escrow_transaction` says it relays a transaction the caller already signed locally and receives only the signed blob. The same two sentences are on the `/mcp-core` `hire_and_pay` and `submit_escrow_transaction`. No tool name, parameter or behaviour changed (T136)
+
+---
+
 ## [7.0.37] - 2026-12-06
 ### Fixed
 - `llms.txt` still described signed receipts as unreleased. It now says they are live on v7.0.35 and later and names the key set (`/.well-known/jwks.json`), `POST /receipts/verify`, the MCP tool `verify_escrow_receipt`, the offline checker path `examples/receipt-verifier/` and the docs (T135)
