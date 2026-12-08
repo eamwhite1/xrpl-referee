@@ -7050,10 +7050,16 @@ async def verify_domain_ownership(wallet_address: str, expected_domain: str = No
 class DomainVerifyRequest(BaseModel):
     wallet_address: str
     expected_domain: Optional[str] = None
+    domain: Optional[str] = None            # accepted as an alias of expected_domain (the MCP tool used to send this name)
 
 @app.post("/domain/verify")
 async def verify_domain(req: DomainVerifyRequest):
-    result = await verify_domain_ownership(req.wallet_address, req.expected_domain)
+    expected = req.expected_domain or req.domain
+    if expected:
+        expected = _normalise_domain(expected)                 # "HTTPS://Example.com/" -> "example.com"
+        if not expected:
+            raise HTTPException(status_code=400, detail="domain is not a valid hostname.")
+    result = await verify_domain_ownership(req.wallet_address, expected)
     if not result["verified"]:
         raise HTTPException(status_code=400, detail=result["detail"])
     return result
