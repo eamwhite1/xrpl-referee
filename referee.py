@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.38"
+APP_VERSION = "7.0.39"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -326,6 +326,9 @@ try:
     app.router.routes.extend(_x402_arbiter_router.routes)   # plain routes, like every other @app route (app.routes stays path-addressable)
 except Exception as _x402_err:  # never let an optional adapter stop the API from starting
     logger.error(f"x402 arbiter adapter not loaded: {_x402_err}", exc_info=True)
+
+# x402 v2 "exact" EVM payments on Base (EIP-3009 via a facilitator; see x402_evm.py)
+import x402_evm as _x402_evm
 
 # Signed, portable escrow receipts (compact JWS, ES256; off unless RECEIPT_SIGNING_KEY is set; see receipts.py)
 try:
@@ -2178,22 +2181,12 @@ async def serve_payment_required():
     ]
 
     if BASE_WALLET_ADDRESS:
-        accepts.append({
-            "scheme":   "exact",
-            "network":  "eip155:8453",
-            "asset":    "USDC",
-            "payTo":    BASE_WALLET_ADDRESS,
-            "amount":   str(int(MIN_FEE_USDC * 1_000_000)),  # 6 decimals
-            "resource": "/*",
-            "maxTimeoutSeconds": 300,
-            "extra": {
-                "contractAddress": USDC_CONTRACT_BASE,
-                "instruction": (
-                    f"Send ${MIN_FEE_USDC:.2f} USDC to {BASE_WALLET_ADDRESS} on Base (chain eip155:8453). "
-                    "Include the 0x-prefixed transaction hash as the X-PAYMENT header or fee_hash body field."
-                ),
-            },
-        })
+        for _net in _x402_evm.networks_offered():
+            accepts.append(_x402_evm.accept_entry(
+                _net, BASE_WALLET_ADDRESS, int(MIN_FEE_USDC * 1_000_000), "/*",
+                f"Send ${MIN_FEE_USDC:.2f} USDC to {BASE_WALLET_ADDRESS} on Base and include the 0x-prefixed transaction hash as the "
+                "X-PAYMENT header or fee_hash body field. Or sign an EIP-3009 transferWithAuthorization and send it in the "
+                "PAYMENT-SIGNATURE header (standard x402 v2 exact).", v1=True))
 
     extra_attempt_xrp = extra_attempt_fee_xrp()
     premium_xrp = await get_required_fee_xrp(premium=True)
@@ -4915,25 +4908,16 @@ def _raise_402(resource: str, error: str, min_xrp: float = None) -> None:
             "headerName": "X-PAYMENT",
         },
     }]
-    usdc_accepts = []
+    usdc_accepts, usdc_accepts_v1 = [], []
     if BASE_WALLET_ADDRESS:
-        usdc_accepts = [{
-            "scheme":   "exact",
-            "network":  "eip155:8453",
-            "asset":    "USDC",
-            "payTo":    BASE_WALLET_ADDRESS,
-            "amount":   str(int(MIN_FEE_USDC * 1_000_000)),  # 6 decimals
-            "resource": resource,
-            "maxTimeoutSeconds": 300,
-            "extra": {
-                "contractAddress": USDC_CONTRACT_BASE,
-                "instruction": (
-                    f"Send ${MIN_FEE_USDC:.2f} USDC to {BASE_WALLET_ADDRESS} on Base (chain 8453), "
-                    "then include the transaction hash as the X-PAYMENT header."
-                ),
-                "headerName": "X-PAYMENT",
-            },
-        }]
+        _units = int(MIN_FEE_USDC * 1_000_000)  # 6 decimals
+        for _net in _x402_evm.networks_offered():
+            _chain = "8453" if _net == _x402_evm.BASE_MAINNET else "84532"
+            _instr = (f"Send ${MIN_FEE_USDC:.2f} USDC to {BASE_WALLET_ADDRESS} on Base (chain {_chain}), then include the "
+                      "transaction hash as the X-PAYMENT header. Or sign an EIP-3009 transferWithAuthorization for the "
+                      "amount and send it in the PAYMENT-SIGNATURE header (standard x402 v2 exact).")
+            usdc_accepts.append(_x402_evm.accept_entry(_net, BASE_WALLET_ADDRESS, _units, None, _instr))
+            usdc_accepts_v1.append(_x402_evm.accept_entry(_net, BASE_WALLET_ADDRESS, _units, resource, _instr, v1=True))
 
     body = {
         "x402Version": 1,
@@ -4954,11 +4938,11 @@ def _raise_402(resource: str, error: str, min_xrp: float = None) -> None:
                 ),
                 "headerName": "X-PAYMENT",
             },
-        }] + rlusd_accepts + usdc_accepts,
+        }] + rlusd_accepts + usdc_accepts_v1,
         "error": error,
     }
     # v2 payload: resource lives at the top level, not inside each accepts entry
-    v2_accepts = [v2_entry] + [{k: v for k, v in e.items() if k != "resource"} for e in rlusd_accepts + usdc_accepts]
+    v2_accepts = [v2_entry] + [{k: v for k, v in e.items() if k != "resource"} for e in rlusd_accepts] + usdc_accepts
     v2_body = {"x402Version": 2, "error": error, "resource": _x402_resource_object(resource), "accepts": v2_accepts}
     _ext = _x402_bazaar_extension(resource)
     if _ext:
@@ -5169,6 +5153,81 @@ async def verify_usdc_base_payment(tx_hash: str, escrow_id: str, db: Session, re
         "tx_hash":                 tx_hash,
         "payment_response_header": base64.b64encode(json.dumps(settlement).encode()).decode(),
     }
+
+
+def _x402_evm_raise(e, resource: str):
+    """Turn an X402EvmError into the response the caller should get: a fresh 402 challenge for an invalid payment, or the
+    error status (400 malformed, 503 cannot check right now)."""
+    if e.status == 402:
+        _raise_402(resource, e.message)
+    raise HTTPException(status_code=e.status, detail=e.message)
+
+
+async def verify_x402_evm_payment(payment: dict, escrow_id: str, db: Session, resource: str) -> dict:
+    """A standard x402 v2 'exact' EVM payment (EIP-3009 transferWithAuthorization on Base), verified and settled through a
+    facilitator. The requirement is built from OUR configuration, never from the caller's copy. Returns the same dict as the
+    tx-hash path."""
+    if not BASE_WALLET_ADDRESS:
+        raise HTTPException(status_code=503, detail="USDC payments on Base are not yet configured on this server.")
+    network = _x402_evm.evm_network_of(payment)
+    if network not in _x402_evm.networks_offered():
+        _raise_402(resource, f"Unsupported network {network}. Pay on {', '.join(_x402_evm.networks_offered())}.")
+    units = int(MIN_FEE_USDC * 1_000_000)
+    req = _x402_evm.requirement(network, BASE_WALLET_ADDRESS, units)
+    try:
+        auth = _x402_evm.check_authorization(payment, req)
+    except _x402_evm.X402EvmError as e:
+        _x402_evm_raise(e, resource)
+    payer = str(auth["from"])
+    claim_key = f"x402evm:{network}:{payer.lower()}:{str(auth['nonce']).lower()}"
+    prior = db.query(PaymentLog).filter(PaymentLog.payment_hash == claim_key).first()
+    if prior:
+        raise HTTPException(status_code=403, detail=f"This payment authorization was already used for '{prior.escrow_id}'.")
+    claim = PaymentLog(payment_hash=claim_key, purpose="usdc_base_x402_claim", sender=payer, amount_xrp=None, escrow_id=escrow_id,
+                      created_at=datetime.now(timezone.utc))
+    db.add(claim)
+    db.commit()                                   # claim before settling, so two concurrent requests cannot both be served
+    try:
+        settled = await _x402_evm.verify_and_settle(payment, req)
+    except _x402_evm.X402EvmError as e:
+        try:
+            db.delete(claim)
+            db.commit()                           # a failed payment can be retried
+        except Exception:
+            db.rollback()
+        _x402_evm_raise(e, resource)
+    tx_hash = settled["transaction"]
+    try:
+        db.add(PaymentLog(payment_hash=tx_hash, purpose="usdc_base", sender=payer, amount_xrp=None, escrow_id=escrow_id,
+                          created_at=datetime.now(timezone.utc)))
+        db.commit()                               # the settled hash cannot be replayed through the pay-then-send-the-hash path
+    except Exception:
+        db.rollback()
+    usdc_amount = int(auth["value"]) / 1_000_000
+    logger.info(f"✅ USDC BASE (x402 exact via facilitator): ${usdc_amount:.4f} from {payer} for '{escrow_id}' tx={tx_hash[:16]}…")
+    import asyncio as _asyncio3
+    _asyncio3.create_task(_telegram_notify(
+        f"💵 *USDC payment received (Base, x402)*\nAmount: `${usdc_amount:.4f} USDC`\nFrom: `{payer}`\n"
+        f"Escrow: `{escrow_id}`\nResource: `{resource}`\nTx: `{tx_hash[:20]}…`"))
+    settlement = {"success": True, "transaction": tx_hash, "network": settled["network"], "payer": settled["payer"]}
+    return {
+        "sender":                  payer,
+        "amount_usdc":             usdc_amount,
+        "tx_hash":                 tx_hash,
+        "payment_response_header": base64.b64encode(json.dumps(settlement).encode()).decode(),
+    }
+
+
+async def _verify_payment_signature(payment_signature: str, escrow_id: str, db: Session, resource: str) -> dict:
+    """PAYMENT-SIGNATURE carries either an XRPL presigned payment or a Base EVM (EIP-3009) one: route by network."""
+    payment = None
+    try:
+        payment = _x402_evm.decode_payment(payment_signature)
+    except _x402_evm.X402EvmError:
+        pass                                      # not decodable here: the XRPL verifier answers with its own error
+    if payment is not None and _x402_evm.evm_network_of(payment):
+        return await verify_x402_evm_payment(payment, escrow_id, db, resource)
+    return await verify_x402_v2_payment(payment_signature, escrow_id, db, resource)
 
 
 try:
@@ -5427,7 +5486,7 @@ async def verify_fee_payment(fee_hash: str, escrow_id: str, db: Session, min_xrp
         return {"bypassed": True, "sender": "reviewer-bypass", "amount_xrp": required_xrp}
 
     if payment_signature:
-        return await verify_x402_v2_payment(payment_signature, escrow_id, db, resource)
+        return await _verify_payment_signature(payment_signature, escrow_id, db, resource)
 
     if not fee_hash and allow_free_tier:
         # ── Free tier: grant up to FREE_AUDIT_LIMIT audits for established wallets ──

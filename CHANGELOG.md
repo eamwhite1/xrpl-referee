@@ -6,6 +6,16 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.39] - 2026-12-08
+### Added
+- The Base USDC option in the x402 402 (`POST /audit` and every other paid route, and `/.well-known/payment-required`) is now the standard challenge: `asset` is the USDC contract `0x833589fC...A02913`, with `extra.name` "USD Coin" and `extra.version` "2"; `extra.contractAddress`, `instruction` and `headerName` are kept for older clients, and the v1 body also carries `maxAmountRequired`. The XRP and RLUSD options, prices and payTo addresses are unchanged (T137)
+- A standard x402 v2 `exact` EVM payment (an EIP-3009 `transferWithAuthorization`, base64 in the `PAYMENT-SIGNATURE` header) is accepted on Base: the requirement is built from our own configuration, a facilitator verifies the signature and settles on chain (Coinbase CDP for mainnet, x402.org for Base Sepolia), and the request is then served with a `PAYMENT-RESPONSE` header. An authorization works once, the settled hash cannot be replayed through the tx-hash path, and a failed payment can be retried. Driven by the reference x402 Python client in tests (T138, T139)
+- Base Sepolia test USDC is offered and accepted only when `X402_BASE_SEPOLIA_ENABLED=1` (T137, T138)
+- Mainnet needs `CDP_API_KEY_ID` and `CDP_API_KEY_SECRET` (or a keyless `X402_FACILITATOR_URL`); without them a standard payment answers 503 with a pointer to the hash path (T139). The pay-then-send-the-hash path is unchanged (T139)
+- docs/x402-base-usdc.md and scripts/x402_base_sepolia_e2e.py
+
+---
+
 ## [7.0.38] - 2026-12-07
 ### Fixed
 - MCP tools/list annotations now match behaviour: `verify_wallet_domain` is `readOnlyHint=True` (it reads the ledger and the toml and writes nothing), and `create_escrow_vault` is `destructiveHint=False` (it creates a vault record and moves no funds). `batch_wallet_trust_scores` stays not read-only and not idempotent because a mainnet call consumes a single-use fee hash and writes a payment log row. `submit_escrow_transaction`, `evaluate_escrow_work` and `fund_xrpl_wallet_via_coinbase` stay `destructiveHint=True` (T136)
