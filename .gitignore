@@ -17,3 +17,7 @@ env/
 
 # --- Logs ---
 *.log
+
+# test-only MPP client (scripts/mpp-client)
+scripts/mpp-client/node_modules/
+scripts/mpp-client/package-lock.json

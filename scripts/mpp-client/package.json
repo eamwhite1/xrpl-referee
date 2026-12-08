@@ -1,0 +1,12 @@
+{
+  "name": "mpp-xrpl-e2e-client",
+  "private": true,
+  "type": "module",
+  "description": "Test-only client for scripts/mpp_xrpl_testnet_e2e.py. Not a runtime dependency of the server.",
+  "dependencies": {
+    "mppx": "0.9.x",
+    "xrpl-mpp-sdk": "0.1.0-beta.4",
+    "xrpl": "^4.0.0",
+    "viem": "^2.54.0"
+  }
+}

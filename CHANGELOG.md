@@ -6,6 +6,17 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.41] - 2026-12-08
+### Added
+- MPP `xrpl` charge option on `POST /audit` (pull mode), behind `MPP_ENABLED` (default off): the audit 402 also sends `Cache-Control: no-store` and a `WWW-Authenticate: Payment` challenge (HMAC-SHA256 id from `MPP_SECRET_KEY`, JCS request with the live fee in drops, 5 minute expiry, network from `MPP_XRPL_NETWORK`). The body and the x402 headers are unchanged, and with MPP off the 402 is identical to before (T141, T142)
+- `Authorization: Payment <credential>` is verified per draft-xrpl-charge-00: challenge id, expiry, route terms, source DID, decoded blob (Payment, recipient, exact drops, no partial payment, sender, InvoiceID), a unique single-use claim, submit, validated tesSUCCESS, then the same checks on the ledger's record including `delivered_amount`. The answer carries `Payment-Receipt` (T143, T144, T145)
+- Failures are 402 with a fresh challenge and an RFC 9457 body (`malformed-credential`, `invalid-challenge` or `verification-failed`), never a raw ledger result; a `hash` payload is refused (T144, T145)
+- Real testnet end to end with Ripple's xrpl-mpp-sdk client: `scripts/mpp_xrpl_testnet_e2e.py` (the run found that rippled API v2 reports `Amount` as `DeliverMax`, now handled, T143)
+### Fixed
+- The global header filter dropped every `WWW-Authenticate` response header (meant for MCP auth prompts); it now keeps a `Payment` challenge (T141)
+
+---
+
 ## [7.0.40] - 2026-12-08
 ### Fixed
 - `verify_wallet_domain` sent the field `domain` but `POST /domain/verify` reads `expected_domain`, so the domain argument was ignored and the call verified whatever Domain the wallet had set. The MCP tool now sends `expected_domain`, and the endpoint also accepts `domain` as an alias; the value is normalised ("HTTPS://Example.com/" becomes "example.com") and a value that is not a hostname is a 400. A wallet whose domain differs from the one asked about no longer verifies, and the MCP tool returns that as `{verified: false, detail}` instead of an HTTP error. With no domain given the behaviour is unchanged (T140)

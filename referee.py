@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.40"
+APP_VERSION = "7.0.41"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -329,6 +329,7 @@ except Exception as _x402_err:  # never let an optional adapter stop the API fro
 
 # x402 v2 "exact" EVM payments on Base (EIP-3009 via a facilitator; see x402_evm.py)
 import x402_evm as _x402_evm
+import mpp_xrpl as _mpp    # MPP 'xrpl' charge method on POST /audit (off unless MPP_ENABLED; see mpp_xrpl.py)
 
 # Signed, portable escrow receipts (compact JWS, ES256; off unless RECEIPT_SIGNING_KEY is set; see receipts.py)
 try:
@@ -403,8 +404,9 @@ async def mcp_smithery_compat(request, call_next):
 
     # Strip any auth-advertising headers that would trigger Smithery's auth prompt.
     # FastMCP 2.3+ adds these even when no auth is configured.
+    # Our own MPP "Payment" challenge on POST /audit is not an auth prompt, so it stays.
     for hdr in ("www-authenticate", "link"):
-        if hdr in response.headers:
+        if hdr in response.headers and not (hdr == "www-authenticate" and response.headers[hdr].startswith("Payment ")):
             del response.headers[hdr]
 
     response.headers["X-AgentTrust-Version"] = APP_VERSION
@@ -4877,7 +4879,7 @@ def _x402_bazaar_extension(resource: str):
     }}
 
 
-def _raise_402(resource: str, error: str, min_xrp: float = None) -> None:
+def _raise_402(resource: str, error: str, min_xrp: float = None, mpp: bool = False, problem: dict = None) -> None:
     """Raise an x402-compliant 402 Payment Required exception.
 
     Emits both the legacy v1 X-Payment-Required header (tx-hash-after-the-fact
@@ -4951,10 +4953,16 @@ def _raise_402(resource: str, error: str, min_xrp: float = None) -> None:
     # X-Payment-Required stays v1 for the tx-hash-after-payment flow (Xaman / human checkout, X-PAYMENT header).
     encoded    = base64.b64encode(json.dumps(body).encode()).decode()
     encoded_v2 = base64.b64encode(json.dumps(v2_body).encode()).decode()
+    headers = {"X-Payment-Required": encoded, "PAYMENT-REQUIRED": encoded_v2}
+    if mpp and _mpp.enabled():                    # MPP: also offer the xrpl charge challenge (POST /audit only)
+        headers["Cache-Control"] = "no-store"
+        headers["WWW-Authenticate"] = _mpp.build_challenge(str(int(round(required_xrp * 1_000_000))), PROTOCOL_WALLET)["header"]
+    if problem is not None:                       # a failed MPP credential: RFC 9457 body, with the fresh challenge headers
+        raise PaymentRequired(JSONResponse(status_code=402, content=problem, headers=headers, media_type="application/problem+json"))
     raise PaymentRequired(JSONResponse(
         status_code=402,
         content=v2_body,
-        headers={"X-Payment-Required": encoded, "PAYMENT-REQUIRED": encoded_v2},
+        headers=headers,
     ))
 
 
@@ -5228,6 +5236,90 @@ async def _verify_payment_signature(payment_signature: str, escrow_id: str, db: 
     if payment is not None and _x402_evm.evm_network_of(payment):
         return await verify_x402_evm_payment(payment, escrow_id, db, resource)
     return await verify_x402_v2_payment(payment_signature, escrow_id, db, resource)
+
+
+async def verify_mpp_xrpl_charge(cred: dict, is_premium: bool, db: Session) -> dict:
+    """MPP xrpl charge, pull mode, for POST /audit. Raises a 402 with a fresh challenge and an RFC 9457 body on any failure.
+    Order: cheap local checks first, then the single-use claim, then the ledger."""
+    import asyncio as _aio
+    claimed_key = None
+    try:
+        required_xrp = await get_required_fee_xrp(premium=is_premium)
+        required_drops = int(round(required_xrp * 1_000_000))
+        net = _mpp.network()
+        payload = cred["payload"]
+        if payload.get("type") == "hash":
+            raise _mpp.MppError("verification-failed", "Push mode (a transaction hash) is not supported. Send a signed transaction blob.")
+        if payload.get("type") != "transaction":
+            raise _mpp.MppError("malformed-credential", "The payload type must be transaction.")
+        chal = cred["challenge"]
+        request = _mpp.check_challenge(chal)                                   # our HMAC (constant time) and expiry
+        amount = _mpp.check_route_terms(request, PROTOCOL_WALLET, required_drops)
+        sender = _mpp.source_address(cred["source"], net)
+        invoice = _mpp.invoice_id_for(chal["id"])
+        tx = _mpp.decode_blob(payload.get("blob"))
+        _mpp.validate_payment(tx, recipient=PROTOCOL_WALLET, amount=amount, sender=sender, invoice_id=invoice)
+        tx_hash = _mpp.tx_hash_of_blob(payload["blob"])
+        # single use: the unique PaymentLog row is the compare-and-set, made before anything is submitted
+        claimed_key = f"mpp:{chal['id']}"
+        try:
+            db.add(PaymentLog(payment_hash=claimed_key, purpose="mpp_claim", sender=sender, amount_xrp=None,
+                              escrow_id=f"audit-mpp-{tx_hash[:12].lower()}", created_at=datetime.now(timezone.utc)))
+            db.commit()
+        except Exception:
+            db.rollback()
+            claimed_key = None
+            raise _mpp.MppError("invalid-challenge", "The challenge is unknown, expired or already used.")
+        client = AsyncJsonRpcClient(XRPL_URL)
+        try:
+            sub = (await client.request(SubmitOnly(tx_blob=payload["blob"]))).result
+        except Exception:
+            raise _mpp.MppError("verification-failed", "The payment could not be submitted to the ledger. Try again.")
+        engine = sub.get("engine_result") or ""
+        if engine not in ("tesSUCCESS", "terQUEUED"):
+            raise _mpp.MppError("verification-failed", _mpp.result_text(engine))
+        claimed_key = None                                                      # submitted: the claim stays, whatever happens next
+        ledger_tx, meta = None, None
+        missing = 0
+        for _ in range(30):
+            try:
+                res = (await client.request(Tx(transaction=tx_hash))).result
+            except Exception:
+                res = {"error": "txnNotFound"}
+            if res.get("error") == "txnNotFound" or "meta" not in res and "metaData" not in res:
+                missing += 1
+            else:
+                meta = res.get("meta") or res.get("metaData")
+                if meta.get("TransactionResult") != "tesSUCCESS":
+                    raise _mpp.MppError("verification-failed", _mpp.result_text(meta.get("TransactionResult")))
+                if res.get("validated") is True:
+                    ledger_tx = res
+                    break
+            await _aio.sleep(1)
+        if ledger_tx is None:
+            raise _mpp.MppError("verification-failed", "The payment was not confirmed in a validated ledger in time. "
+                                "If it settles later it will not be credited to this challenge.")
+        recorded = ledger_tx.get("tx_json") or ledger_tx
+        delivered = meta.get("delivered_amount", recorded.get("Amount"))
+        _mpp.validate_payment(recorded, recipient=PROTOCOL_WALLET, amount=amount, sender=sender, invoice_id=invoice, delivered=delivered)
+        if str(ledger_tx.get("hash") or tx_hash).upper() != tx_hash:
+            raise _mpp.MppError("verification-failed", "The settled transaction is not the one that was presented.")
+    except _mpp.MppError as e:
+        if claimed_key:                                                         # nothing was submitted: the challenge can be used again
+            try:
+                db.query(PaymentLog).filter(PaymentLog.payment_hash == claimed_key).delete()
+                db.commit()
+            except Exception:
+                db.rollback()
+        await _raise_audit_payment_required(is_premium, problem=_mpp.problem_body(e.slug, e.detail))
+    try:                                                                        # the settled hash cannot be replayed through the x402 hash path
+        db.add(PaymentLog(payment_hash=tx_hash, purpose="mpp_xrpl", sender=sender, amount_xrp=int(amount) / 1_000_000,
+                          escrow_id=f"audit-mpp-{tx_hash[:12].lower()}", created_at=datetime.now(timezone.utc)))
+        db.commit()
+    except Exception:
+        db.rollback()
+    logger.info(f"✅ MPP xrpl charge: {int(amount) / 1_000_000:.6f} XRP from {sender} tx={tx_hash[:16]}…")
+    return {"receipt": _mpp.receipt_header(tx_hash, ledger_tx.get("ledger_index")), "tx_hash": tx_hash, "sender": sender}
 
 
 try:
@@ -9853,7 +9945,7 @@ async def run_ai_audit(
 _PAYMENT_CREDENTIAL_HEADERS = ("payment-signature", "x-payment", "x-payment-hash", "x-reviewer-token")
 
 
-async def _raise_audit_payment_required(is_premium: bool) -> None:
+async def _raise_audit_payment_required(is_premium: bool, problem: dict = None) -> None:
     fee_xrp = await get_required_fee_xrp(premium=is_premium)
     fee_usd = PREMIUM_FEE_USD if is_premium else MIN_FEE_USD
     fee_usdc = PREMIUM_FEE_USD if is_premium else MIN_FEE_USDC
@@ -9864,7 +9956,7 @@ async def _raise_audit_payment_required(is_premium: bool) -> None:
         f"Option 2: Send ${fee_usdc:.2f} USDC to {BASE_WALLET_ADDRESS or '(not configured)'} on Base (chain 8453). "
         "Include the transaction hash as the X-PAYMENT header (or fee_hash body field). "
         "Or provide a PAYMENT-SIGNATURE header (x402 v2 XRPL presigned flow).",
-        min_xrp=fee_xrp,
+        min_xrp=fee_xrp, mpp=True, problem=problem,
     )
 
 
@@ -9881,6 +9973,8 @@ async def _probe_402_audit(request: Request):
     """A request with no payment credential gets the x402 402 first, before body validation can answer 422."""
     if any(request.headers.get(h) for h in _PAYMENT_CREDENTIAL_HEADERS):
         return
+    if _mpp.enabled() and request.headers.get("authorization", "").strip().lower().startswith("payment "):
+        return                                    # an MPP credential: the handler verifies it
     data = await _request_json_body(request)
     if data.get("fee_hash"):
         return
@@ -9910,18 +10004,30 @@ async def standalone_audit(
     x_payment: Optional[str] = Header(None),  # x402 standard header
     x_reviewer_token: Optional[str] = Header(None),
     payment_signature: Optional[str] = Header(None, alias="PAYMENT-SIGNATURE"),
+    authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db),
     response: Response = None,
 ):
     fee_hash = (req.fee_hash or x_payment_hash or x_payment or "").strip()
     is_premium = bool(req.require_consensus)
-    if not fee_hash and not x_reviewer_token and not payment_signature:
+    mpp_cred = None
+    if _mpp.enabled() and not fee_hash and not x_reviewer_token and not payment_signature:
+        try:
+            mpp_cred = _mpp.parse_authorization(authorization)
+        except _mpp.MppError as e:
+            await _raise_audit_payment_required(is_premium, problem=_mpp.problem_body(e.slug, e.detail))
+    if not fee_hash and not x_reviewer_token and not payment_signature and mpp_cred is None:
         await _raise_audit_payment_required(is_premium)
 
-    audit_id = f"audit-{(fee_hash or 'reviewer')[:16].lower()}"
-    fee_result = await verify_fee_payment(fee_hash=fee_hash, escrow_id=audit_id, db=db, resource="/audit", reviewer_token=x_reviewer_token, payment_signature=payment_signature, allow_free_tier=False)
-    if response is not None and fee_result.get("payment_response_header"):
-        response.headers["PAYMENT-RESPONSE"] = fee_result["payment_response_header"]
+    if mpp_cred is not None:
+        paid = await verify_mpp_xrpl_charge(mpp_cred, is_premium, db)
+        if response is not None:
+            response.headers["Payment-Receipt"] = paid["receipt"]
+    else:
+        audit_id = f"audit-{(fee_hash or 'reviewer')[:16].lower()}"
+        fee_result = await verify_fee_payment(fee_hash=fee_hash, escrow_id=audit_id, db=db, resource="/audit", reviewer_token=x_reviewer_token, payment_signature=payment_signature, allow_free_tier=False)
+        if response is not None and fee_result.get("payment_response_header"):
+            response.headers["PAYMENT-RESPONSE"] = fee_result["payment_response_header"]
 
     try:
         verdict_dict, model_used = await run_ai_audit(
