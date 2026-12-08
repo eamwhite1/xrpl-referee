@@ -6,6 +6,12 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.40] - 2026-12-08
+### Fixed
+- `verify_wallet_domain` sent the field `domain` but `POST /domain/verify` reads `expected_domain`, so the domain argument was ignored and the call verified whatever Domain the wallet had set. The MCP tool now sends `expected_domain`, and the endpoint also accepts `domain` as an alias; the value is normalised ("HTTPS://Example.com/" becomes "example.com") and a value that is not a hostname is a 400. A wallet whose domain differs from the one asked about no longer verifies, and the MCP tool returns that as `{verified: false, detail}` instead of an HTTP error. With no domain given the behaviour is unchanged (T140)
+
+---
+
 ## [7.0.39] - 2026-12-08
 ### Added
 - The Base USDC option in the x402 402 (`POST /audit` and every other paid route, and `/.well-known/payment-required`) is now the standard challenge: `asset` is the USDC contract `0x833589fC...A02913`, with `extra.name` "USD Coin" and `extra.version` "2"; `extra.contractAddress`, `instruction` and `headerName` are kept for older clients, and the v1 body also carries `maxAmountRequired`. The XRP and RLUSD options, prices and payTo addresses are unchanged (T137)

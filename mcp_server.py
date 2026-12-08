@@ -2319,8 +2319,14 @@ async def verify_wallet_domain(
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.post(
             f"{REFEREE_BASE}/domain/verify",
-            json={"wallet_address": wallet_address, "domain": domain},
+            json={"wallet_address": wallet_address, "expected_domain": domain},
         )
+        if res.status_code == 400:                       # not verified is an answer, not an error
+            try:
+                detail = res.json().get("detail")
+            except Exception:
+                detail = None
+            return {"verified": False, "domain": domain, "wallet": wallet_address, "detail": detail or "Domain could not be verified."}
         res.raise_for_status()
         return res.json()
 
