@@ -138,9 +138,9 @@ def source_address(source: str, net: str) -> str:
     """The classic address in a `did:pkh:xrpl:<network>:<address>` source, for our network."""
     parts = source.split(":")
     if len(parts) != 5 or parts[:3] != ["did", "pkh", "xrpl"]:
-        raise MppError("malformed-credential", "The source must be did:pkh:xrpl:<network>:<address>.")
+        raise MppError("malformed-credential", f"The source must be did:pkh:xrpl:{net}:<address>.")
     if parts[3] != net:
-        raise MppError("verification-failed", "The credential is for a different XRPL network.")
+        raise MppError("verification-failed", f"The credential is for a different XRPL network. This server expects a source of the form did:pkh:xrpl:{net}:<address>.")
     if not is_valid_classic_address(parts[4]):
         raise MppError("malformed-credential", "The source address is not a valid XRPL classic address.")
     return parts[4]

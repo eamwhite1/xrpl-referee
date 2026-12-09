@@ -6,6 +6,14 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.42] - 2026-12-09
+### Fixed
+- The MPP "different XRPL network" and malformed-source errors now say which source format is expected (`did:pkh:xrpl:<network>:<address>` for the configured network) (T146)
+- `GET /stats` never counted standalone `POST /audit` calls (they keep no vault row, so `total_audits` only covers escrow audits). It now also returns `paid_audits`: the paid standalone audits on any rail (XRP, RLUSD, USDC on Base, MPP), counted from the payment log without the single-use claim rows. `total_audits` is unchanged (T147)
+- README, llms.txt and docs/mpp-xrpl.md tell MPP clients to pass `seed` (not an xrpl.js Wallet) and, on mainnet, `rpcUrl` such as `wss://s1.ripple.com`, because the SDK's default `wss://xrplcluster.com` fails on `ledger_current`
+
+---
+
 ## [7.0.41] - 2026-12-08
 ### Added
 - MPP `xrpl` charge option on `POST /audit` (pull mode), behind `MPP_ENABLED` (default off): the audit 402 also sends `Cache-Control: no-store` and a `WWW-Authenticate: Payment` challenge (HMAC-SHA256 id from `MPP_SECRET_KEY`, JCS request with the live fee in drops, 5 minute expiry, network from `MPP_XRPL_NETWORK`). The body and the x402 headers are unchanged, and with MPP off the 402 is identical to before (T141, T142)

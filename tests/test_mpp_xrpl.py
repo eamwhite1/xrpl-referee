@@ -352,3 +352,39 @@ def test_t143_a_ledger_that_reports_amount_as_delivermax_api_v2_is_verified(mpp)
     _, ch = challenge(mpp)
     r, blob = pay(mpp, ch)
     assert r.status_code == 200 and json.loads(unb64u(r.headers["payment-receipt"]))["txHash"] == M.tx_hash_of_blob(blob)
+
+
+# T146 -----------------------------------------------------------------------------------------------------------------
+def test_t146_the_wrong_network_error_names_the_source_format_that_is_expected(mpp):
+    other = Wallet.create()
+    _, ch = challenge(mpp)
+    r, _ = pay(mpp, ch, source=f"did:pkh:xrpl:mainnet:{mpp.payer.address}")                                     # the fixture's network is testnet
+    assert_problem(r, "verification-failed")
+    assert f"did:pkh:xrpl:{NET}:<address>" in r.json()["detail"] and "different XRPL network" in r.json()["detail"]
+    _, ch2 = challenge(mpp)
+    r2, _ = pay(mpp, ch2, source="not-a-did")
+    assert_problem(r2, "malformed-credential")
+    assert f"did:pkh:xrpl:{NET}:<address>" in r2.json()["detail"]
+    assert other.address not in r.text                                                                           # nothing echoed beyond the format
+
+
+# T147 -----------------------------------------------------------------------------------------------------------------
+def test_t147_stats_counts_each_paid_standalone_audit_once_and_not_the_claim_rows(mpp, monkeypatch):
+    monkeypatch.setattr(R, "_stats_cache", {"value": None, "cached_at": 0})
+    assert mpp.client.get("/stats").json()["paid_audits"] == 0
+    _, ch = challenge(mpp)
+    assert pay(mpp, ch)[0].status_code == 200
+    with mpp.SL() as d:
+        purposes = sorted(p.purpose for p in d.query(R.PaymentLog).all())
+    assert purposes == ["mpp_claim", "mpp_xrpl"]                                                                  # two rows, one paid audit
+    monkeypatch.setattr(R, "_stats_cache", {"value": None, "cached_at": 0})
+    assert mpp.client.get("/stats").json()["paid_audits"] == 1
+    now = datetime.now(timezone.utc)
+    with mpp.SL() as d:
+        d.add_all([R.PaymentLog(payment_hash="0xaa", purpose="usdc_base", escrow_id="audit-0xaa", created_at=now),          # another rail: counted
+                   R.PaymentLog(payment_hash="x402evm:1", purpose="usdc_base_x402_claim", escrow_id="audit-1", created_at=now),   # a claim: not
+                   R.PaymentLog(payment_hash="ESC1", purpose="xrp", escrow_id="TN-ABCD-1234", created_at=now)])                  # an escrow fee: not
+        d.commit()
+    monkeypatch.setattr(R, "_stats_cache", {"value": None, "cached_at": 0})
+    s = mpp.client.get("/stats").json()
+    assert s["paid_audits"] == 2 and s["total_audits"] == 0                                                       # total_audits keeps its meaning

@@ -22,5 +22,11 @@ A challenge pays once. If the blob was never accepted by the ledger the challeng
 
 The ledger connection is the existing `XRPL_URL`.
 
+## Client notes
+- **Pass `seed`, not an xrpl.js `Wallet`.** With xrpl-mpp-sdk's `charge()` give it `seed: "s..."`; a plain xrpl.js `Wallet` object fails inside the SDK because it expects its own wrapper.
+- **Pass `rpcUrl` on mainnet**, for example `charge({ seed, mode: "pull", network: "mainnet", rpcUrl: "wss://s1.ripple.com" })`. The SDK's default mainnet node (`wss://xrplcluster.com`) fails on `ledger_current`.
+- Use `mode: "pull"`. `source` is `did:pkh:xrpl:mainnet:<address>` on mainnet (the network in `MPP_XRPL_NETWORK`); the SDK builds it for you.
+- Reference: a mainnet payment made this way settled in ledger 108873290 (tx `94B832D663B80B2BAD1085D250BD03A30D0D666A74935F1A9A0C456C7277770A`).
+
 ## Testing
 `scripts/mpp_xrpl_testnet_e2e.py` runs this server locally against the XRPL testnet and pays it with Ripple's xrpl-mpp-sdk client (`scripts/mpp-client`, test-only). No mainnet spend.
