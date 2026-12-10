@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.41"
+APP_VERSION = "7.0.42"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -1394,10 +1394,16 @@ async def get_platform_stats():
             registered_wallets = db.execute(text(
                 "SELECT COUNT(*) FROM bootstrapped_wallet"
             )).scalar() or 0
+            # Standalone POST /audit keeps no vault row, so total_audits never saw it. Each paid one leaves a payment_logs row
+            # whose escrow_id starts "audit-" (any rail: XRP, RLUSD, USDC, MPP); single-use claim rows are not payments.
+            paid_audits = db.execute(text(
+                "SELECT COUNT(*) FROM payment_logs WHERE escrow_id LIKE 'audit-%' AND COALESCE(purpose, '') NOT LIKE '%_claim'"
+            )).scalar() or 0
             result = {
                 "total_escrows": total_escrows,
                 "completed_escrows": completed_escrows,
                 "total_audits": total_audits,
+                "paid_audits": paid_audits,
                 "registered_wallets": registered_wallets,
                 "cached_at": datetime.now(timezone.utc).isoformat(),
             }

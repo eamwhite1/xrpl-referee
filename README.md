@@ -365,6 +365,9 @@ Set `release_mode="challenge_window_hrs:N"` (N=1–24) to hold payment after PAS
 
 Every audit costs **$0.10** (XRP, RLUSD on XRPL, or USDC on Base) paid to `rmcSrkpZ2i2kuvtCPeTVetee9SixP4djR` on XRPL Mainnet. Each transaction hash is single-use (anti-replay). New agent wallets and new Pro accounts get 3 free escrows, each including the AI check.
 
+
+**Pay with MPP (XRPL).** `POST /audit` also accepts the Machine Payments Protocol `xrpl` charge in pull mode: the 402 carries a `WWW-Authenticate: Payment` challenge, and you answer with `Authorization: Payment <credential>` carrying a signed XRP Payment. With xrpl-mpp-sdk, pass `seed` (not an xrpl.js `Wallet`) and, on mainnet, `rpcUrl` (for example `wss://s1.ripple.com`), because the SDK's default node `wss://xrplcluster.com` fails on `ledger_current`. Details: [docs/mpp-xrpl.md](docs/mpp-xrpl.md).
+
 ---
 
 ## Agent Discovery
