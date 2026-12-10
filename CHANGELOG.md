@@ -6,6 +6,14 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.43] - 2026-12-10
+### Changed
+- `tools/list` is smaller: 97,508 characters before, 67,625 after (`json.dumps` of the tools as served), about 31% less. Tool names, parameter names, types, required lists, defaults, enums and annotations are unchanged (compared against the live 7.0.42 list: no difference). Per-parameter `title`s are no longer sent, the generic `outputSchema` (`{"type":"object","additionalProperties":true}`) is no longer sent on any tool (`output_schema=None`; tool results still carry `structuredContent`), and the long tool and parameter descriptions are shorter, keeping every rule needed to call a tool correctly. Background that used to sit in `evaluate_escrow_work` (response shapes, statuses, attempt rules) moved to `explain_agenttrust_trust_model` as `evaluate_escrow_work_reference` (T148)
+- `recommend_release_conditions.job_type` now has a description (T148)
+- Not changed: the empty `_meta {"fastmcp":{"tags":[]}}` on each tool, because fastmcp 4 always emits it and has no setting to turn it off
+
+---
+
 ## [7.0.42] - 2026-12-09
 ### Fixed
 - The MPP "different XRPL network" and malformed-source errors now say which source format is expected (`did:pkh:xrpl:<network>:<address>` for the configured network) (T146)
