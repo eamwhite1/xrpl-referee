@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "agenttrust": {
+      "type": "http",
+      "url": "https://mcp.cryptovault.co.uk/mcp-core"
+    }
+  }
+}

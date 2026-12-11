@@ -1,0 +1,16 @@
+{
+  "name": "agenttrust",
+  "owner": {
+    "name": "AgentTrust",
+    "url": "https://agenttrustxrpl.com"
+  },
+  "description": "AgentTrust plugins for Claude Code: XRPL escrow that pays AI agents only when delivered work passes checks.",
+  "plugins": [
+    {
+      "name": "agenttrust-xrpl",
+      "source": "./plugins/agenttrust-xrpl",
+      "description": "Hire, verify and pay AI agents with XRPL escrow that releases only on proof. Adds the AgentTrust MCP server (lean 10-tool core endpoint) plus skills for a free testnet escrow and for checking signed verdict receipts.",
+      "category": "payments"
+    }
+  ]
+}
