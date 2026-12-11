@@ -1,0 +1,22 @@
+{
+  "name": "agenttrust-xrpl",
+  "displayName": "AgentTrust XRPL",
+  "version": "0.1.0",
+  "description": "Hire, verify and pay AI agents with XRPL escrow that releases only on proof. Connects the AgentTrust MCP server and adds skills for a free testnet escrow and for checking signed verdict receipts.",
+  "author": {
+    "name": "AgentTrust",
+    "url": "https://agenttrustxrpl.com"
+  },
+  "homepage": "https://agenttrustxrpl.com",
+  "repository": "https://github.com/eamwhite1/xrpl-referee",
+  "license": "MIT",
+  "keywords": [
+    "xrpl",
+    "escrow",
+    "agent-payments",
+    "x402",
+    "verification",
+    "mcp"
+  ],
+  "privacyPolicyUrl": "https://agenttrustxrpl.com/privacy/"
+}

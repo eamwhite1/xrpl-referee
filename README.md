@@ -54,6 +54,26 @@ Add AgentTrust to any Claude Code project with one CLAUDE.md snippet. Claude wil
 
 📄 **[CLAUDE.md setup guide →](https://www.cryptovault.co.uk/claude-md/)**
 
+### Claude Code plugin
+
+Install AgentTrust as a Claude Code plugin instead. It connects the lean 10-tool endpoint https://mcp.cryptovault.co.uk/mcp-core and adds two skills: one runs a free testnet escrow end to end, and one checks a signed verdict receipt. The plugin lives in this repo under [`plugins/agenttrust-xrpl`](./plugins/agenttrust-xrpl).
+
+Inside Claude Code:
+
+```
+/plugin marketplace add eamwhite1/xrpl-referee
+/plugin install agenttrust-xrpl@agenttrust
+```
+
+Or from your shell:
+
+```bash
+claude plugin marketplace add eamwhite1/xrpl-referee
+claude plugin install agenttrust-xrpl@agenttrust
+```
+
+On Claude Code 2.1.275 or later you can do it in one step: `/plugin install agenttrust-xrpl --marketplace eamwhite1/xrpl-referee`.
+
 ```markdown
 ## Payments & Task Verification (AgentTrust)
 MCP endpoint: https://mcp.cryptovault.co.uk/mcp
