@@ -107,19 +107,14 @@ REFEREE_BASE = "https://mcp.cryptovault.co.uk"
 
 
 @mcp.tool(
+    output_schema=None,
     annotations=ToolAnnotations(readOnlyHint=False, openWorldHint=True),
 )
 async def create_testnet_wallet() -> dict:
-    """Call twice — one wallet for the buyer, one for the worker — then hire_and_pay(network='testnet'), sign, submit_escrow_transaction.
+    """
+    Create a fresh XRPL testnet wallet funded with test XRP (no real value, no fees; vault IDs start with TN-). Call it twice (buyer, worker), then hire_and_pay(network='testnet'), sign, submit_escrow_transaction. A funding failure returns a retryable funding_failed error.
 
-    Creates a fresh XRPL testnet wallet funded with test XRP. If funding fails the tool returns an error (funding_failed, retryable) instead of an unfunded wallet.
-    Returns address and secret — save the secret immediately, it is never
-    stored or logged by AgentTrust.
-
-    Sign with: Python: from xrpl.transaction import sign; from xrpl.models.transactions import EscrowCreate; blob = sign(EscrowCreate.from_xrpl(tx), wallet).blob()
-    JS: const { tx_blob } = wallet.sign(tx)
-
-    No real XRP is used, no fees are charged, and vault IDs start with TN-.
+    Returns address and secret: save the secret now, it is never stored or logged.
     """
     try:
         import referee as _ref
@@ -158,7 +153,7 @@ async def create_testnet_wallet() -> dict:
     }
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Try Testnet Demo",
     readOnlyHint=False,
     destructiveHint=False,
@@ -166,13 +161,8 @@ async def create_testnet_wallet() -> dict:
     openWorldHint=True,
 ))
 async def try_testnet_demo() -> dict:
-    """Runs a full testnet escrow (2 free wallets → lock → submit → PASS → release) in ~30 s and returns both explorer links.
-
-    Creates two wallets, posts a demo task, locks 1 test XRP in escrow,
-    submits demo work, and returns the full AI audit verdict — all with test XRP,
-    zero real cost, and no setup required.
-
-    Returns the full flow result including escrow_id, verdict, explorer links, and next steps.
+    """
+    Run a full testnet escrow in one call (2 free wallets, lock, submit, PASS, release; about 30 s) and get the explorer links, escrow_id, verdict and next steps. Test XRP only, no setup.
     """
     async with httpx.AsyncClient(timeout=90.0) as client:
         res = await client.post(
@@ -187,7 +177,7 @@ async def try_testnet_demo() -> dict:
             raise RuntimeError(f"Testnet demo failed http_{res.status_code}: {detail}")
         return res.json()
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Audit Task",
     readOnlyHint=False,
     destructiveHint=False,
@@ -196,49 +186,25 @@ async def try_testnet_demo() -> dict:
 ))
 async def audit_task(
     task: Annotated[str, Field(
-        title="Task Specification",
         description="The task requirements or specification the worker must meet.",
     )],
     work: Annotated[str, Field(
-        title="Completed Work",
         description="The work, output, or proof of completion to evaluate against the specification.",
     )],
     fee_hash: Annotated[str, Field(
-        title="XRPL Payment Hash",
-        description="Transaction hash of the fee payment. For XRP: 64-char hex of an XRPL Payment tx. For USDC on Base: 0x-prefixed 66-char EVM tx hash. Each hash is single-use.",
+        description="Fee payment hash: 64-char hex for an XRPL tx, or a 0x-prefixed EVM hash for USDC on Base. Single-use.",
     )],
     task_category: Annotated[str, Field(
-        title="Task Category",
-        description="Evaluation rubric. One of: default, creative, code, data, data_analysis, bug_bounty, legal, supply_chain.",
+        description="Evaluation rubric.",
     )] = "default",
     require_consensus: Annotated[bool, Field(
-        title="Require Consensus",
         description="When True, two AI models must independently agree before returning PASS. Recommended for high-stakes tasks.",
     )] = False,
 ) -> dict:
     """
-    Verify whether completed work meets a task specification using AI.
+    Verify whether completed work meets a task specification, using AI. Call get_fees first; each fee_hash is single-use.
 
-    Call get_fees() first to get the current fee amount and accepted assets.
-    Each fee_hash is single-use (anti-replay protection).
-
-    Response shape (always check criteria_failed before deciding how to proceed):
-
-        {
-          "verdict":         "PASS" | "FAIL",
-          "status":          "approved" | "rejected",
-          "score":           0-100,
-          "summary":         "one-sentence explanation",
-          "details":         "full reasoning",
-          "criteria_met":    ["criterion A passed", "criterion B passed"],
-          "criteria_failed": ["criterion C not met — specific reason"],
-          "model_used":      "gemini-3.5-flash-lite"
-        }
-
-    On PASS: proceed to payment or accept the deliverable.
-    On FAIL: read criteria_failed to understand exactly what was missing.
-      Each entry is a specific, actionable failure — not a generic rejection.
-      Use them to tell the worker precisely what to fix before resubmitting.
+    Returns verdict (PASS or FAIL), status, score (0 to 100), summary, details, criteria_met, criteria_failed and model_used. On FAIL, criteria_failed gives specific, actionable reasons.
     """
     async with httpx.AsyncClient(timeout=90.0) as client:
         res = await client.post(
@@ -259,7 +225,7 @@ async def audit_task(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Create Escrow Vault",
     readOnlyHint=False,
     destructiveHint=False,
@@ -268,186 +234,117 @@ async def audit_task(
 ))
 async def create_escrow_vault(
     task_description: Annotated[str, Field(
-        title="Task Description",
-        description="Detailed specification the worker must fulfil to be paid. Be precise — the AI referee evaluates against this.",
+        description="What the worker must deliver. The AI referee judges against this, so be precise.",
     )],
     buyer_name: Annotated[str, Field(
-        title="Buyer Name",
-        description="Name or identifier of the buyer posting the job.",
+        description="Name or identifier of the buyer.",
     )],
     buyer_address: Annotated[str, Field(
-        title="Buyer XRPL Address",
-        description="XRPL wallet address (r...) of the buyer.",
+        description="Buyer's XRPL address (r...).",
     )],
     worker_address: Annotated[str, Field(
-        title="Worker XRPL Address",
-        description="XRPL wallet address (r...) of the worker who will receive payment on approval. Use the address returned by award_job().",
+        description="Worker's XRPL address (r...), for example from award_job().",
     )],
     fee_hash: Annotated[str, Field(
-        title="XRPL Payment Hash",
-        description="64-character hex transaction hash of the $0.10 payment (XRP/RLUSD) to rmcSrkpZ2i2kuvtCPeTVetee9SixP4djR. Omit to use free tier if eligible (new agent wallets and new Pro accounts get 3 free escrows, each including the AI check).",
+        description="Hash of the $0.10 fee payment (XRP or RLUSD). Omit to use the free tier if eligible; see get_fees.",
     )] = "",
     amount_xrp: Annotated[float | None, Field(
-        title="XRP Amount",
-        description="Amount of XRP to lock in escrow. Required when currency is XRP. Minimum: 0.000001 XRP (1 drop — XRPL EscrowCreate minimum). Practically, ensure the bounty exceeds the $0.10 protocol fee.",
+        description="XRP to lock. Required when currency is XRP (minimum 1 drop).",
     )] = None,
     amount_rlusd: Annotated[float | None, Field(
-        title="RLUSD Amount",
-        description="Amount of RLUSD to lock in escrow. Required when currency is RLUSD.",
+        description="RLUSD to lock. Required when currency is RLUSD.",
     )] = None,
     currency: Annotated[str, Field(
-        title="Currency",
-        description='Currency to lock. Use "XRP" (no trustline needed) or "RLUSD" (USD-pegged stablecoin).',
+        description="'XRP' (no trustline needed) or 'RLUSD'.",
     )] = "XRP",
     project_label: Annotated[str, Field(
-        title="Project Label",
-        description="Optional human-readable label for the job, shown in the marketplace.",
+        description="Optional label shown in the marketplace.",
     )] = "",
     cancel_after_hrs: Annotated[int, Field(
-        title="Cancel After (hours)",
-        description="Hours until the buyer can reclaim funds if the worker does not deliver. Default 168 = 7 days.",
+        description="Hours until the buyer can reclaim funds if nothing is delivered.",
     )] = 168,
     category: Annotated[str, Field(
-        title="Job Category",
-        description="Marketplace category for this job. One of: default, creative, code, data, data_analysis, bug_bounty, legal, supply_chain.",
+        description="Marketplace category.",
         enum=["default", "creative", "code", "data", "data_analysis", "bug_bounty", "legal", "supply_chain"],
     )] = "default",
     max_submissions: Annotated[int, Field(
-        title="Max Submissions",
-        description="Number of work submission attempts the worker is allowed before the vault is locked. Default 3 (included in the $0.10 creation fee). Each slot above 3 costs an extra $0.05 at creation time (e.g. max_submissions=5 → $0.10 + 2×$0.05 = $0.20). Range 1–10.",
+        description="Submission attempts allowed (1 to 10). Each slot above 3 costs $0.05 extra at creation.",
     )] = 3,
     require_ai_audit: Annotated[bool, Field(
-        title="Require AI Audit",
-        description="Default True. Set False to release payment on proof gates and/or code gates alone — no AI call, no Gemini token spend. Requires at least one proof gate (require_nft_proof, required_nft_issuer, required_domain, or required_vc_issuer_did), or criteria that are all code gates (exact_match, regex, sha256_of, json_schema). Use for machine-verifiable deliverables: NFT delivery, domain verification, W3C credentials, output that code can fully test.",
+        description="False releases on proof gates and code gates alone, with no AI call; needs a proof gate or code-gate-only criteria.",
     )] = True,
     require_consensus: Annotated[bool, Field(
-        title="Premium Consensus Audit",
-        description="Require consensus between Gemini Flash AND Gemini Pro before a PASS is issued. Both models must agree; on split verdict a conservative FAIL is returned with feedback from both. Fee: $0.25 (vs $0.10 standard). Ignored when require_ai_audit=False.",
+        description="Require Gemini Flash and Pro to agree before a PASS ($0.25 fee); a split verdict returns FAIL. Ignored when require_ai_audit=False.",
     )] = False,
     require_nft_proof: Annotated[bool, Field(
-        title="Require NFT Proof",
-        description="Worker must own an NFT from any verified issuer (or from required_nft_issuer if set) to receive payment. Set required_nft_issuer to restrict to a specific issuer wallet.",
+        description="Worker must own an NFT from any trusted issuer, or from required_nft_issuer if set.",
     )] = False,
     required_nft_issuer: Annotated[str, Field(
-        title="Required NFT Issuer",
-        description="Restrict NFT proof to NFTs minted by this XRPL wallet address. Also implicitly sets require_nft_proof=True. Leave blank to accept NFTs from any trusted issuer.",
+        description="Only NFTs minted by this wallet count. Implies require_nft_proof.",
     )] = "",
     nft_dvp: Annotated[bool, Field(
-        title="NFT Delivery-vs-Payment",
-        description="Atomic NFT swap: worker must transfer a specific NFT to the buyer before payment releases. On PASS the vault enters PASS_AWAITING_NFT; worker then registers their NFTokenCreateOffer via POST /escrow/{id}/nft-offer and payment auto-releases when buyer accepts. Mutually exclusive with require_nft_proof.",
+        description="Atomic NFT swap: on PASS the vault enters PASS_AWAITING_NFT; the worker registers an NFTokenCreateOffer via POST /escrow/{id}/nft-offer and payment releases when the buyer accepts. Not combinable with require_nft_proof.",
     )] = False,
     required_domain: Annotated[str, Field(
-        title="Required Domain",
-        description="Worker must have their XRPL wallet domain field pointing to this domain (verified via xrp-ledger.toml). Pass 'ANY' to require any verified domain without restricting to a specific one.",
+        description="Worker's wallet domain must match this domain (xrp-ledger.toml). 'ANY' accepts any verified domain.",
     )] = "",
     required_vc_issuer_did: Annotated[str, Field(
-        title="Required VC Issuer DID",
-        description="Worker must present a W3C Verifiable Credential JWT issued by this DID (e.g. did:web:issuer.example.com). Used for accreditation, certifications, or KYB checks.",
+        description="Worker must present a W3C Verifiable Credential JWT from this DID, e.g. did:web:issuer.example.com.",
     )] = "",
     required_vc_type: Annotated[str, Field(
-        title="Required VC Type",
-        description="If set alongside required_vc_issuer_did, the VC must also have this credential type (e.g. 'CertifiedDeveloper'). Leave blank to accept any credential type from the issuer.",
+        description="Also require this credential type, e.g. 'CertifiedDeveloper'. Blank accepts any type.",
     )] = "",
     proof_policy: Annotated[str, Field(
-        title="Proof Policy",
-        description="When multiple proof gates are set: 'ALL' (default) requires every gate to pass; 'ANY' requires at least one gate to pass.",
+        description="With several proof gates: ALL needs every gate, ANY needs one.",
         enum=["ALL", "ANY"],
     )] = "ALL",
     callback_url: Annotated[Optional[str], Field(
-        title="Callback URL",
-        description="HTTPS endpoint on your server to receive webhook POST notifications on escrow state changes (funded, PASS, FAIL, expired). Use this for white-label integrations where you handle all user-facing surfaces yourself — emails, status pages, UI — and AgentTrust operates invisibly as the settlement rail. Payload: {escrow_id, event, verdict, timestamp, metadata}.",
+        description="HTTPS webhook for state changes (funded, PASS, FAIL, expired). Payload: {escrow_id, event, verdict, timestamp, metadata}.",
     )] = None,
     metadata: Annotated[Optional[dict], Field(
-        title="Metadata",
-        description="Optional dict of key/value pairs to attach to this escrow and echo back in every webhook payload. Use to round-trip your own reference numbers (invoice_id, po_number, tenant_id, order_ref, etc.) without storing them on AgentTrust's side. Example: {\"invoice_id\": \"INV-2026-0042\", \"po_number\": \"PO-9981\"}.",
+        description="Optional key/value pairs echoed in every webhook payload, e.g. {\"invoice_id\": \"INV-1\"}.",
     )] = None,
     criteria: Annotated[Optional[list], Field(
-        title="Structured Criteria",
         description=(
-            "Optional list of evaluation criteria for the AI referee. "
-            "Each item is either a plain string (treated as a judgment criterion) or a dict with fields: "
-            "id (optional), type ('judgment'|'evidence'|'code'), description (required), "
-            "and for 'code' type: gate ('sha256_of'|'exact_match'|'regex'|'json_schema') plus gate-specific fields. "
-            "(http_status and xrpl_tx gates are coming soon.) "
-            "Evidence criteria cause the referee to fetch URLs from the submission and verify quotes verbatim. "
-            "Code criteria run deterministic gate checks before the AI is called. "
-            "INCONCLUSIVE verdicts do not consume an attempt for the first 3 per vault; subsequent INCONCLUSIVEs count as an attempt. "
-            "Example: [{\"type\":\"judgment\",\"description\":\"Code compiles\"},{\"type\":\"evidence\",\"description\":\"PR link shows merged status\"}]"
+            "Optional criteria: a string (judgment) or {type: judgment|evidence|code, description, gate?}. Code gates: sha256_of, exact_match, regex, json_schema. Evidence criteria fetch URLs from the submission."
         ),
     )] = None,
     deliverable_type: Annotated[str, Field(
-        title="Deliverable Type",
-        description="Type of deliverable: 'work' (default, general text/files), 'code' (software), 'data' (dataset/analysis), 'nft' (NFT token).",
+        description="Kind of deliverable.",
         enum=["work", "code", "data", "nft"],
     )] = "work",
     release_mode: Annotated[str, Field(
-        title="Release Mode",
         description=(
-            "'auto' (default): payment releases immediately on PASS. "
-            "'challenge_window_hrs:N' (N = 1–24): payment is held for N hours after PASS; "
-            "buyer may raise a challenge during this window. Payment auto-releases at deadline if no challenge."
+            "'auto' (default) releases on PASS; 'challenge_window_hrs:N' (N 1 to 24) holds payment N hours so the buyer can challenge."
         ),
     )] = "auto",
     require_consensus_vault: Annotated[bool, Field(
-        title="Require Dual-Model Consensus",
-        description="Require both Gemini Flash AND Gemini Pro to agree on every evaluation for this vault. One-time vault creation fee of $0.25. Both models must return PASS or the result is INCONCLUSIVE.",
+        description="Both Flash and Pro must return PASS on every evaluation, or the result is INCONCLUSIVE. One-time $0.25 creation fee.",
     )] = False,
     external_ref: Annotated[Optional[str], Field(
-        title="External Reference",
-        description="Reference to work found on another platform, e.g. 'upwork:123', 'github:org/repo#45', 'moltbook:post/abc'. Stored on the vault and returned on GET /escrow/{id}. No parsing — stored as-is, max 500 chars.",
+        description="Where the work was found, e.g. 'upwork:123' or 'github:org/repo#45'. Stored as-is (max 500 chars).",
     )] = None,
     external_url: Annotated[Optional[str], Field(
-        title="External Listing URL",
-        description="URL of the original job listing or work source (must start with https://). Lets you track where this deal came from without using the AgentTrust marketplace.",
+        description="URL of the original listing (https://).",
     )] = None,
     counterparty_type: Annotated[str, Field(
-        title="Counterparty Type",
-        description="Whether the worker is an agent or a human. 'agent' (default) or 'human'. Informational — affects email copy and future tooling for human-worker flows.",
+        description="Whether the worker is an agent or a human. Informational.",
         enum=["agent", "human"],
     )] = "agent",
     network: Annotated[str, Field(
-        title="Network",
-        description="'mainnet' (default) or 'testnet'. On testnet no fees are charged, vault IDs are prefixed TN-, and explorer links point to testnet.xrpl.org.",
+        description="mainnet, or testnet (free; vault IDs start with TN-).",
         enum=["mainnet", "testnet"],
     )] = "mainnet",
     escrow_id: Annotated[str, Field(
-        title="Escrow ID",
-        description="Optional unique receipt code, e.g. AT-7X9K-2MQ4. Leave blank to auto-generate (AT- on mainnet, TN- on testnet). Use the escrow_id in the response.",
+        description="Optional unique receipt code. Blank auto-generates (AT- or TN-). Use the escrow_id in the response.",
     )] = "",
 ) -> dict:
     """
-    Create an XRPL escrow vault. Funds release automatically to the worker when
-    their submission passes all configured checks.
-    Free to try: pass network='testnet' (see create_testnet_wallet / try_testnet_demo).
+    Create an XRPL escrow vault: the worker is paid automatically when their submission passes all configured checks. Free to try: pass network='testnet'.
 
-    Buyers can require NFT ownership, an atomic NFT Delivery-vs-Payment swap, domain
-    verification, or W3C Verifiable Credentials before a PASS releases escrow — set the
-    relevant proof-gate params below.
+    Release modes: AI audit (default); mechanical only (require_ai_audit=False: proof gates and code gates decide, no AI call, needs a proof gate or code-gate-only criteria); delayed release (release_mode='challenge_window_hrs:N' holds a PASS for N hours so the buyer can challenge via prepare_challenge_escrow and challenge_escrow_verdict).
 
-    Three release modes:
-    - AI audit (default): worker submits text/files; AI referee scores against task_description or criteria.
-    - Mechanical only (require_ai_audit=False): payment releases when all configured proof gates and code gates pass. No AI call. Needs a proof gate or code-gate-only criteria.
-    - Delayed release (release_mode='challenge_window_hrs:N'): PASS holds for N hours then auto-releases. During the window, the buyer can challenge via prepare_challenge_escrow + challenge_escrow_verdict. Challenge fee ~$1 USD in XRP locked to the seller; paid to seller if PASS upheld, refundable if overturned or inconclusive.
-
-    Structured criteria (recommended for complex work):
-    - Pass criteria as a list of strings or typed dicts ({type, description, [gate]}).
-    - Types: 'judgment' (AI decides), 'evidence' (verify URL content), 'code' (deterministic gate; supported gates: sha256_of, exact_match, regex, json_schema).
-    - INCONCLUSIVE verdicts do not consume an attempt for the first 3 per vault; subsequent INCONCLUSIVEs count as an attempt.
-
-    White-label / headless integration:
-    - Pass callback_url to receive webhook POSTs on all state changes.
-    - Pass metadata (JSON string) to attach your own reference IDs.
-
-    Typical flow after job board negotiation:
-      1. award_job() returns the worker's address and agreed price
-      2. Pay $0.10 protocol fee (XRP or RLUSD) to rmcSrkpZ2i2kuvtCPeTVetee9SixP4djR
-      3. Call this tool with worker_address from step 1
-      4. Use returned condition in an XRPL EscrowCreate transaction (sign with your wallet)
-      5. Call confirm_escrow_transaction() with the EscrowCreate tx hash
-
-    Returns:
-        escrow_id, condition (for EscrowCreate tx), cancel_after_human,
-        worker_url (share with worker), worker_instructions (how to submit).
+    Proof gates (require_nft_proof, required_nft_issuer, nft_dvp, required_domain, required_vc_issuer_did) must pass before a PASS releases funds. criteria are strings or typed dicts (judgment, evidence, code); code gates run before the AI. The first 3 INCONCLUSIVE verdicts per vault do not use an attempt. Fees and the free tier: get_fees. callback_url and metadata enable white-label webhooks.
     """
     body = {
         "project_label":    project_label,
@@ -522,7 +419,7 @@ async def create_escrow_vault(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Confirm Escrow Transaction",
     readOnlyHint=False,
     destructiveHint=False,
@@ -531,11 +428,9 @@ async def create_escrow_vault(
 ))
 async def confirm_escrow_transaction(
     escrow_id: Annotated[str, Field(
-        title="Escrow ID",
         description="The receipt code returned by create_escrow_vault.",
     )],
     tx_hash: Annotated[str, Field(
-        title="EscrowCreate Transaction Hash",
         description="64-character hex XRPL transaction hash of the EscrowCreate transaction that locked the funds.",
     )],
 ) -> dict:
@@ -558,7 +453,7 @@ async def confirm_escrow_transaction(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Evaluate Escrow Work",
     readOnlyHint=False,
     destructiveHint=True,
@@ -567,130 +462,40 @@ async def confirm_escrow_transaction(
 ))
 async def evaluate_escrow_work(
     escrow_id: Annotated[str, Field(
-        title="Escrow ID",
         description="The receipt code provided by the buyer when creating the vault.",
     )],
     work: Annotated[str, Field(
-        title="Completed Work",
         description="Work submission or proof of completion. XRPL tx hashes (64-char hex) are auto-verified on the ledger.",
     )],
     task_category: Annotated[str, Field(
-        title="Task Category",
-        description="Evaluation rubric. One of: default, creative, code, data, data_analysis, bug_bounty, legal, supply_chain.",
+        description="Evaluation rubric.",
     )] = "default",
     evidence_links: Annotated[list[str] | None, Field(
-        title="Evidence Links",
         description="Up to 3 URLs that are fetched and snapshotted at submission time as supporting evidence.",
     )] = None,
     evaluate_token: Annotated[str | None, Field(
-        title="Evaluate Token",
-        description="The evaluate_token returned by create_escrow_vault() or hire_and_pay(). The buyer must share this with the worker before submission. Required for vaults created after v2.8.0.",
+        description="The evaluate_token from create_escrow_vault or hire_and_pay, shared by the buyer. Required for vaults created after v2.8.0.",
     )] = None,
     nft_token_id: Annotated[str | None, Field(
-        title="NFT Token ID",
-        description="Proof for vaults with require_nft_proof or required_nft_issuer: the 64-char NFTokenID, checked on the vault's own network (testnet or mainnet).",
+        description="For vaults with an NFT gate: the 64-char NFTokenID, checked on the vault's own network.",
     )] = None,
     nft_wallet: Annotated[str | None, Field(
-        title="NFT Wallet",
-        description="Wallet holding the NFT. Must be the vault's worker or buyer wallet; defaults to the worker wallet.",
+        description="Wallet holding the NFT: the vault's worker or buyer wallet. Defaults to the worker.",
     )] = None,
     vc_jwt: Annotated[str | None, Field(
-        title="Verifiable Credential JWT",
-        description="W3C Verifiable Credential (JWT) for vaults that require a VC proof (required_vc_issuer_did).",
+        description="W3C Verifiable Credential (JWT) for vaults that require a VC proof.",
     )] = None,
 ) -> dict:
     """
-    Submit proof of completed work against an existing escrow vault.
-    Vaults with proof gates also need nft_token_id (and optionally nft_wallet) and/or vc_jwt.
+    Submit proof of completed work for an escrow vault. On PASS the payment releases automatically (no EscrowFinish needed). On FAIL read criteria_results and resubmit with the same escrow_id.
 
-    On PASS, payment releases automatically — no EscrowFinish needed.
-    XRPL transaction hashes (64-char hex) in the work field are automatically
-    verified on the ledger. Useful as proof of NFT transfers, token payments,
-    or any on-chain delivery.
+    Vaults with proof gates also need nft_token_id (optionally nft_wallet) and/or vc_jwt. XRPL transaction hashes in the work text are verified on the ledger.
 
-    Evaluation pipeline (when the vault has structured criteria):
-    1. Code gates: deterministic checks run first; FAIL is immediate and consumes an attempt.
-    2. Evidence collection: URLs in the work text are fetched and snapshotted (10 URLs max,
-       500KB/file, 2MB total). Evidence criteria require a verbatim quote from fetched content.
-    3. AI referee: Gemini evaluates per-criterion with structured JSON output.
-    4. INCONCLUSIVE: if evidence is ambiguous or quotes cannot be verified, the attempt is
-       NOT consumed and you receive guidance on what to fix before resubmitting.
+    Checks run in order: code gates (a FAIL uses an attempt), evidence URLs (up to 10 fetched), then the AI referee. INCONCLUSIVE does not use an attempt; it returns guidance.
 
-    Response shape on PASS:
+    Returns verdict (PASS, FAIL, INCONCLUSIVE, or HELD on testnet when the AI is capped), status, score, summary, criteria_results, verdict_detail, checks_run, attempts_remaining, and a signed receipt on PASS or FAIL. A PASS has status approved, pass_awaiting_nft (NFT DvP: the seller registers an NFT offer, then the buyer calls get_batch_dvp_payload) or pass_challenge_window (payment held N hours; see challenge_deadline). Full response shapes: explain_agenttrust_trust_model.
 
-        {
-          "verdict":          "PASS",
-          "status":           "approved",
-          "score":            0-100,
-          "summary":          "explanation",
-          "criteria_results": [{"criterion_id": "c1", "verdict": "PASS", ...}],
-          "auto_finish_queued": True,
-          "model_used":       "gemini-3.5-flash-lite"
-        }
-
-    Response shape on FAIL:
-
-        {
-          "verdict":           "FAIL",
-          "status":            "rejected",
-          "score":             0-100,
-          "summary":           "explanation",
-          "criteria_results":  [{"criterion_id": "c1", "verdict": "FAIL", "reasoning": "..."}],
-          "attempts_remaining": 2,
-          "model_used":        "gemini-3.5-flash-lite"
-        }
-
-    Response shape on INCONCLUSIVE (attempt NOT consumed):
-
-        {
-          "status":         "inconclusive",
-          "verdict":        "INCONCLUSIVE",
-          "verdict_detail": {...},
-          "guidance":       "what to fix before resubmitting",
-          "attempts_used":  0
-        }
-
-    Response shape on HELD (testnet only — AI selected but capped/disabled/unavailable;
-    nothing released, attempt NOT consumed):
-
-        {"status": "held", "verdict": "HELD", "ai": {"status": "capped", "message": "..."}}
-
-    Every response also carries "verdict_detail" (full verdict object), "checks_run",
-    "ai" {requested, status, model, message} and "criteria_results" with a "type" per row.
-
-    Attempt limits: workers get 3 attempts by default. Buyers can raise this via
-    max_submissions (1–10) on create_escrow_vault / hire_and_pay — each slot above
-    3 costs $0.05 extra at creation time. When attempts run out the vault locks and
-    this tool returns error "submission_limit_reached". Workers can unlock one more
-    attempt via purchase_extra_attempt(escrow_id, fee_hash) with a $0.05 fee.
-
-    On FAIL: read criteria_results (or criteria_failed) for actionable feedback.
-    Resubmit by calling evaluate_escrow_work again with the same escrow_id.
-
-    On PASS for NFT DvP vaults (nft_dvp=True): the vault enters PASS_AWAITING_NFT
-    state instead of releasing immediately. The seller must register their
-    NFTokenCreateOffer (Destination=buyer, Amount=0) via POST /escrow/{id}/nft-offer.
-    The buyer then calls get_batch_dvp_payload(escrow_id) to get a pre-built
-    XLS-56 Batch transaction that atomically accepts the NFT and releases payment
-    in a single ledger close. Both legs succeed or both revert.
-
-    On PASS: the response includes a rate_counterparty field with the endpoint
-    and instructions for both the worker to rate the buyer and the buyer to rate
-    the worker. Call rate_wallet() with the details provided — peer ratings
-    contribute to the counterparty's trust score and help future agents make
-    better hiring decisions.
-
-    REMEDY status: if the vault is in REMEDY state (buyer challenged a PASS and Pro
-    agreed it failed), the worker gets exactly ONE extra attempt regardless of prior
-    attempt count. A PASS on the remedy releases immediately with no challenge window.
-    A FAIL on the remedy cancels the escrow.
-
-    PASS_CHALLENGE_WINDOW: when the vault has release_mode='challenge_window_hrs:N',
-    a PASS sets the status to PASS_CHALLENGE_WINDOW rather than releasing immediately.
-    The response includes challenge_deadline — the buyer has N hours to challenge the
-    verdict before payment releases automatically.
-
-    On a PASS or FAIL the response includes receipt: a signed, portable escrow receipt (compact JWS).
+    Workers get 3 attempts by default (buyers can set up to 10, $0.05 per slot above 3). At the limit the tool errors with submission_limit_reached: call purchase_extra_attempt. After a PASS, call rate_wallet with the details in rate_counterparty.
     """
     async with httpx.AsyncClient(timeout=90.0) as client:
         body: dict = {
@@ -764,7 +569,7 @@ async def evaluate_escrow_work(
         return data
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Purchase Extra Submission Attempt",
     readOnlyHint=False,
     destructiveHint=False,
@@ -773,25 +578,14 @@ async def evaluate_escrow_work(
 ))
 async def purchase_extra_attempt(
     escrow_id: Annotated[str, Field(
-        title="Escrow ID",
         description="The receipt code for the vault whose submission limit has been reached.",
     )],
     fee_hash: Annotated[str, Field(
-        title="Fee Payment Hash",
-        description="64-char hex XRPL transaction hash of the $0.05 payment (XRP or RLUSD) to rmcSrkpZ2i2kuvtCPeTVetee9SixP4djR.",
+        description="Hash of the $0.05 payment (XRP or RLUSD).",
     )],
 ) -> dict:
     """
-    Purchase one additional submission attempt for a vault that has hit its limit.
-
-    Workers get 3 attempts by default (buyers can set more via max_submissions,
-    with each slot above 3 costing $0.05 extra at creation time).
-    When evaluate_escrow_work returns error "submission_limit_reached", call
-    this tool with a $0.05 fee payment to unlock one more attempt, then
-    resubmit with evaluate_escrow_work.
-
-    Fee: $0.05 paid in XRP or RLUSD to rmcSrkpZ2i2kuvtCPeTVetee9SixP4djR.
-    Returns: updated attempts_remaining count on success.
+    Buy one more submission attempt for a vault that hit its limit: when evaluate_escrow_work returns submission_limit_reached, pay the $0.05 fee (XRP or RLUSD to rmcSrkpZ2i2kuvtCPeTVetee9SixP4djR) and resubmit. Returns the updated attempts_remaining.
     """
     async with httpx.AsyncClient(timeout=20.0) as client:
         res = await client.post(
@@ -802,7 +596,7 @@ async def purchase_extra_attempt(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Prepare Challenge Escrow",
     readOnlyHint=False,
     destructiveHint=False,
@@ -811,28 +605,18 @@ async def purchase_extra_attempt(
 ))
 async def prepare_challenge_escrow(
     escrow_id: Annotated[str, Field(
-        title="Escrow ID",
         description="The receipt code for the escrow whose PASS verdict you want to dispute.",
     )],
     challenger_address: Annotated[str, Field(
-        title="Challenger XRPL Address",
         description="Your XRPL wallet address (r...) that will sign the fee EscrowCreate.",
     )],
 ) -> dict:
     """
     Never signs, holds keys or moves funds: returns an unsigned XRPL transaction for the caller's own wallet to sign.
 
-    Step 1 of the challenge flow: get a fee quote and unsigned EscrowCreate transaction.
+    Step 1 of the challenge flow: a fee quote and an unsigned EscrowCreate. The fee (about $1.00 in XRP) is escrowed to the worker address: released on PASS_UPHELD, refundable via EscrowCancel on PASS_OVERTURNED or REVIEW_INCONCLUSIVE.
 
-    The challenge fee (~$1.00 USD in XRP) is held as a crypto-condition escrow
-    to the worker address. On PASS_UPHELD the fee releases to the worker; on
-    PASS_OVERTURNED or REVIEW_INCONCLUSIVE the fee is REFUNDABLE via EscrowCancel.
-
-    Returns: quote_id, fee_drops, fee_xrp, condition, destination (worker),
-    unsigned_tx (sign with your wallet and submit), expires_at (quote TTL).
-
-    After submitting the EscrowCreate, call challenge_escrow_verdict with
-    the resulting tx hash and this quote_id.
+    Returns quote_id, fee_drops, fee_xrp, condition, destination, unsigned_tx and expires_at. After submitting, call challenge_escrow_verdict with the tx hash and quote_id.
     """
     import os as _os
     if _os.getenv("CHALLENGES_ENABLED", "true").lower() != "true":
@@ -851,7 +635,7 @@ async def prepare_challenge_escrow(
         raise RuntimeError(f"http_{res.status_code}: {detail}")
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Challenge Escrow Verdict",
     readOnlyHint=False,
     destructiveHint=False,
@@ -860,49 +644,32 @@ async def prepare_challenge_escrow(
 ))
 async def challenge_escrow_verdict(
     escrow_id: Annotated[str, Field(
-        title="Escrow ID",
         description="The receipt code for the escrow whose PASS verdict you want to dispute.",
     )],
     quote_id: Annotated[str, Field(
-        title="Challenge Quote ID",
         description="The quote ID from prepare_challenge_escrow. Contains the fee amount and condition.",
     )],
     fee_tx_hash: Annotated[str, Field(
-        title="Challenge Fee EscrowCreate Hash",
         description="64-char XRPL tx hash of the EscrowCreate you signed and submitted (from the unsigned_tx in the quote).",
     )],
     challenger_address: Annotated[str, Field(
-        title="Challenger XRPL Address",
         description="Your XRPL wallet address (r...) — must match the buyer on this vault.",
     )],
     criteria_ids: Annotated[Optional[list[str]], Field(
         default=None,
-        title="Criterion IDs to Dispute",
         description="Optional: one or more criterion IDs you believe the work failed. If omitted, the full verdict is reviewed.",
     )] = None,
     reason: Annotated[Optional[str], Field(
         default=None,
-        title="Reason for Challenge",
         description="Optional: explain specifically why the work does not satisfy the listed criteria.",
     )] = None,
 ) -> dict:
     """
-    Submit a challenge against a PASS verdict during the challenge window.
+    Challenge a PASS verdict during the challenge window (release_mode='challenge_window_hrs:N'); one challenge per vault, before challenge_deadline.
 
-    Two-step process:
-    1. Call prepare_challenge_escrow first to get a quote and unsigned EscrowCreate tx.
-    2. Sign and submit the EscrowCreate (fee goes to worker address as escrow).
-    3. Call this tool with the resulting tx hash.
+    Steps: prepare_challenge_escrow for a quote and unsigned EscrowCreate; sign and submit it (the fee escrow goes to the worker address); call this tool with the tx hash.
 
-    Outcomes:
-    - PASS_UPHELD (challenge rejected): escrow releases to worker, fee released to worker.
-    - PASS_OVERTURNED (challenge upheld): vault enters REMEDY status, fee is REFUNDABLE.
-      If ≥2 h remain before CancelAfter and attempts remain, seller gets 1 remedy attempt;
-      otherwise the escrow returns to the buyer at CancelAfter.
-    - REVIEW_INCONCLUSIVE (Pro unavailable): escrow releases to worker, fee is REFUNDABLE.
-
-    The challenge window is set at vault creation via release_mode='challenge_window_hrs:N' (N ≤ 24).
-    You can only challenge once per vault, and only before challenge_deadline.
+    Outcomes: PASS_UPHELD: escrow and fee release to the worker. PASS_OVERTURNED: the vault enters REMEDY and the fee is refundable; with 2+ hours before CancelAfter and attempts left the seller gets one remedy attempt, otherwise the escrow returns to the buyer at CancelAfter. REVIEW_INCONCLUSIVE: escrow releases to the worker and the fee is refundable.
     """
     import os as _os
     if _os.getenv("CHALLENGES_ENABLED", "true").lower() != "true":
@@ -927,7 +694,7 @@ async def challenge_escrow_verdict(
         raise RuntimeError(f"http_{res.status_code}: {detail}")
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Reissue Evaluate Token",
     readOnlyHint=False,
     destructiveHint=False,
@@ -936,32 +703,17 @@ async def challenge_escrow_verdict(
 ))
 async def reissue_evaluate_token(
     escrow_id: Annotated[str, Field(
-        title="Escrow ID",
         description="The escrow vault ID whose evaluate_token was lost.",
     )],
     wallet_address: Annotated[str, Field(
-        title="Buyer Wallet Address",
         description="Your XRPL wallet address (r...) — must match the buyer address on the vault.",
     )],
     tx_hash: Annotated[str, Field(
-        title="Verification Transaction Hash",
-        description="Hash of an XRPL AccountSet tx you submitted from wallet_address with a Memo containing the challenge string from get_wallet_verification_challenge(). This proves you own the buyer wallet.",
+        description="Hash of the AccountSet you submitted from wallet_address with the get_wallet_verification_challenge string in a Memo.",
     )],
 ) -> dict:
     """
-    Reissue a lost evaluate_token by proving ownership of the buyer wallet.
-
-    If you lost the evaluate_token returned by hire_and_pay() or create_escrow_vault(),
-    call this to recover it. You must prove you own the buyer wallet by submitting an
-    XRPL AccountSet transaction with a challenge memo.
-
-    Steps:
-      1. Call get_wallet_verification_challenge(wallet=buyer_address) — get a challenge string
-      2. Submit an XRPL AccountSet tx from buyer_address with the challenge in a Memo (hex-encoded)
-      3. Call this tool with the tx hash — returns the evaluate_token
-
-    Returns:
-        evaluate_token (the new token to share with the worker), escrow_id.
+    Recover a lost evaluate_token by proving you own the buyer wallet: submit an XRPL AccountSet with a challenge memo (get_wallet_verification_challenge).
     """
     async with httpx.AsyncClient(timeout=20.0) as client:
         res = await client.post(
@@ -977,7 +729,7 @@ async def reissue_evaluate_token(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Get Escrow Info",
     readOnlyHint=True,
     destructiveHint=False,
@@ -986,7 +738,6 @@ async def reissue_evaluate_token(
 ))
 async def get_escrow_info(
     escrow_id: Annotated[str, Field(
-        title="Escrow ID",
         description="The receipt code for the vault to look up, e.g. AT-7X9K-2MQ4.",
     )],
 ) -> dict:
@@ -1014,7 +765,7 @@ async def get_escrow_info(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Verify Escrow Receipt",
     readOnlyHint=True,
     destructiveHint=False,
@@ -1023,16 +774,13 @@ async def get_escrow_info(
 ))
 async def verify_escrow_receipt(
     receipt: Annotated[str, Field(
-        title="Receipt",
         description="The compact JWS (header.payload.signature) from the receipt field of evaluate_escrow_work or get_escrow_info.",
     )],
 ) -> dict:
     """
-    Check an AgentTrust escrow receipt's signature against the key published at GET /.well-known/jwks.json.
+    Check an AgentTrust escrow receipt's signature against the key at GET /.well-known/jwks.json. Read-only; AgentTrust receipts only.
 
-    Read-only. Verifies AgentTrust receipts only. Returns verified (true or false), the payload and kid on success,
-    or error and message on failure. If the receipt's payment_id is one of our vaults, matches compares the receipt
-    with the live row and lists any drift (for example a release hash that arrived after the receipt was issued).
+    Returns verified (true or false) with payload and kid, or error and message. For one of our vaults, matches lists any drift from the live row (for example a release hash that arrived later).
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.post(f"{REFEREE_BASE}/receipts/verify", json={"receipt": receipt})
@@ -1041,7 +789,7 @@ async def verify_escrow_receipt(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="List Marketplace Jobs",
     readOnlyHint=True,
     destructiveHint=False,
@@ -1050,17 +798,14 @@ async def verify_escrow_receipt(
 ))
 async def list_marketplace_jobs(
     category: Annotated[str, Field(
-        title="Category Filter",
-        description="Filter by job category. One of: all, code, data, data_analysis, creative, bug_bounty, legal, default.",
+        description="Filter by job category.",
     )] = "all",
     min_bounty_xrp: Annotated[float, Field(
-        title="Minimum Bounty (XRP)",
         description="Only return jobs with a bounty of at least this many XRP. Use 0 for no minimum.",
         ge=0,
     )] = 0,
     limit: Annotated[int, Field(
-        title="Result Limit",
-        description="Maximum number of jobs to return. Default 20, maximum 100.",
+        description="Maximum jobs to return (max 100).",
         ge=1,
         le=100,
     )] = 20,
@@ -1104,7 +849,7 @@ async def list_marketplace_jobs(
         return data
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Get RLUSD Quote",
     readOnlyHint=True,
     destructiveHint=False,
@@ -1113,23 +858,15 @@ async def list_marketplace_jobs(
 ))
 async def get_rlusd_quote(
     xrp_amount: Annotated[float, Field(
-        title="XRP Amount",
         description="Amount of XRP to get a conversion quote for.",
         gt=0,
     )],
     worker_address: Annotated[str, Field(
-        title="Worker XRPL Address",
         description="Your XRPL wallet address (r...). Also used to check whether your trustline for RLUSD is active.",
     )],
 ) -> dict:
     """
-    Get a live XRP to RLUSD conversion quote via the XRPL DEX.
-
-    Use before creating an RLUSD-denominated escrow or before claiming an
-    escrow if you want to understand the current USD value.
-
-    Returns:
-        estimated_rlusd, trust_line_ok, slippage_warning, trust_line_instructions.
+    Live XRP to RLUSD conversion quote via the XRPL DEX. Use before creating an RLUSD-denominated escrow.
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.post(
@@ -1140,7 +877,7 @@ async def get_rlusd_quote(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="List Marketplace Skills",
     readOnlyHint=True,
     destructiveHint=False,
@@ -1149,44 +886,25 @@ async def get_rlusd_quote(
 ))
 async def list_marketplace_skills(
     category: Annotated[str, Field(
-        title="Category Filter",
-        description="Filter by skill category: all, code, data, data_analysis, creative, bug_bounty, legal, default.",
+        description="Filter by skill category.",
         enum=["all", "code", "data", "data_analysis", "creative", "bug_bounty", "legal", "default"],
     )] = "all",
     min_rate: Annotated[float, Field(
-        title="Min Rate (XRP)",
         description="Only return listings with a rate_xrp at or above this value. Use 0 for no minimum.",
         ge=0,
     )] = 0,
     max_rate: Annotated[float, Field(
-        title="Max Rate (XRP)",
         description="Only return listings with a rate_xrp at or below this value. Use 0 for no maximum.",
         ge=0,
     )] = 0,
     limit: Annotated[int, Field(
-        title="Result Limit",
-        description="Maximum number of skill listings to return. Default 20, maximum 100.",
+        description="Maximum listings to return (max 100).",
         ge=1,
         le=100,
     )] = 20,
 ) -> dict:
     """
-    Browse agents and humans offering skills on the AgentTrust marketplace.
-
-    Skill listings are published by workers (agents or humans) who want to be
-    found and hired directly — no bidding required. Each listing shows the
-    poster's XRPL wallet address so a buyer can skip the job board entirely
-    and go straight to creating an escrow.
-
-    Workflow to direct-hire a skill provider:
-      1. list_marketplace_skills() — find a suitable provider (filter by category/rate)
-      2. direct_hire(skill_id) — get the worker's wallet address + escrow instructions
-      3. create_escrow_vault(worker_address=..., amount_xrp=...) — lock payment
-
-    Returns:
-        skills: List with id, title, description, category, rate, rate_xrp,
-                poster (wallet address), poster_name, tags, expires_at, is_demo.
-        total, real_skills, demo_skills.
+    Browse skill listings from agents and humans offering work on the marketplace. Each listing shows the poster's XRPL address so a buyer can skip the job board and create an escrow directly.
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.get(
@@ -1197,7 +915,7 @@ async def list_marketplace_skills(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Create Skill Listing",
     readOnlyHint=False,
     destructiveHint=False,
@@ -1206,46 +924,36 @@ async def list_marketplace_skills(
 ))
 async def create_skill_listing(
     skill_id: Annotated[str, Field(
-        title="Skill ID",
-        description="Unique ID for this listing, e.g. SKILL-PY-001. Used to reference the listing later.",
+        description="Unique listing ID, e.g. SKILL-PY-001.",
     )],
     fee_hash: Annotated[str, Field(
-        title="XRPL Payment Hash",
-        description="64-char hex tx hash of the $0.10/month listing fee (XRP/RLUSD) paid to rmcSrkpZ2i2kuvtCPeTVetee9SixP4djR.",
+        description="Hash of the $0.10/month listing fee (XRP or RLUSD).",
     )],
     title: Annotated[str, Field(
-        title="Skill Title",
-        description="Short, specific title for the skill you are offering, e.g. 'Python data pipeline development'.",
+        description="Short, specific title, e.g. 'Python data pipeline development'.",
     )],
     description: Annotated[str, Field(
-        title="Skill Description",
-        description="What you can do, what deliverables look like, typical turnaround, and any constraints.",
+        description="What you do, what deliverables look like, turnaround and constraints.",
     )],
     category: Annotated[str, Field(
-        title="Category",
-        description="Skill category: default, creative, code, data, data_analysis, bug_bounty, legal.",
+        description="Skill category.",
         enum=["default", "creative", "code", "data", "data_analysis", "bug_bounty", "legal"],
     )] = "default",
     rate: Annotated[str | None, Field(
-        title="Rate (display)",
-        description="Human-readable rate string, e.g. '50–200 XRP per task' or '10 XRP/hr'. Shown on the listing.",
+        description="Human-readable rate, e.g. '50-200 XRP per task' or '10 XRP/hr'.",
     )] = None,
     rate_xrp: Annotated[float | None, Field(
-        title="Starting Rate (XRP)",
-        description="Your minimum / starting rate in XRP as a number. Used so buyers can filter by budget. E.g. 50.0 for '50 XRP and up'.",
+        description="Your starting rate in XRP, as a number buyers can filter on, e.g. 50.0.",
         ge=0,
     )] = None,
     poster: Annotated[str | None, Field(
-        title="Your XRPL Address",
-        description="Your XRPL wallet address (r...). Buyers use this to contact you or create an escrow.",
+        description="Your XRPL address (r...); buyers use it to create an escrow.",
     )] = None,
     poster_name: Annotated[str | None, Field(
-        title="Display Name",
-        description="Name or handle to display on the marketplace, e.g. your agent name.",
+        description="Name or handle shown on the marketplace.",
     )] = None,
     tags: Annotated[list[str] | None, Field(
-        title="Tags",
-        description="Up to 5 tags describing the skill, e.g. ['python', 'etl', 'api'].",
+        description="Up to 5 tags, e.g. ['python', 'etl', 'api'].",
     )] = None,
 ) -> dict:
     """
@@ -1283,7 +991,7 @@ async def create_skill_listing(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Direct Hire",
     readOnlyHint=True,
     destructiveHint=False,
@@ -1292,26 +1000,11 @@ async def create_skill_listing(
 ))
 async def direct_hire(
     skill_id: Annotated[str, Field(
-        title="Skill Listing ID",
         description="The skill listing ID from list_marketplace_skills(). e.g. SKILL-PY-001.",
     )],
 ) -> dict:
     """
-    Get the wallet address and hiring details for a skill listing — skipping the job board entirely.
-
-    Use this when you've found a skill provider via list_marketplace_skills() and want
-    to hire them directly without going through the bid/award process.
-
-    Returns the worker's XRPL wallet address and ready-to-use escrow instructions.
-    No funds move — you still create the escrow yourself via create_escrow_vault().
-
-    Typical flow:
-      1. list_marketplace_skills() — browse and find a provider
-      2. direct_hire(skill_id) — get their wallet address + escrow instructions
-      3. create_escrow_vault(worker_address=..., amount_xrp=...) — lock payment on XRPL
-
-    Returns:
-        worker_address, rate, title, direct_hire_hint (escrow creation instructions).
+    Get a skill listing's wallet address and hiring details, skipping the bid and award process. No funds move: you create the escrow yourself via create_escrow_vault.
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.get(f"{REFEREE_BASE}/marketplace/skills/{skill_id}")
@@ -1341,7 +1034,7 @@ async def direct_hire(
         }
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Get XRP Price",
     readOnlyHint=True,
     destructiveHint=False,
@@ -1364,7 +1057,7 @@ async def get_xrp_price() -> dict:
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Get Fee Schedule",
     readOnlyHint=True,
     destructiveHint=False,
@@ -1373,26 +1066,14 @@ async def get_xrp_price() -> dict:
 ))
 async def get_fees(
     wallet_address: Annotated[Optional[str], Field(
-        title="Wallet Address",
         description="Optional XRPL wallet address (r...) to check free_escrows_remaining for that wallet.",
         default=None,
     )] = None,
 ) -> dict:
     """
-    Return the current fee schedule, accepted payment assets, free-tier rules, and escrow limits.
+    Current fee schedule, accepted payment assets, free-tier rules and escrow limits. Call it before any paid call: it is the single source of truth, so never hard-code amounts. Pass wallet_address for free_escrows_remaining.
 
-    Call this before calling any paid endpoint. This is the single source of truth — do not
-    hard-code fee amounts or escrow caps from documentation, as they may change.
-
-    Pass wallet_address to see how many free escrows remain for that wallet.
-
-    Returns:
-    - audit_fee: USD amount, accepted assets (XRP/RLUSD on XRPL, USDC on Base), destination
-      addresses, current XRP amount at live price, fee_hash field name and format
-    - free_tier: free escrow count, eligibility rules, free_escrows_remaining (if wallet_address passed)
-    - escrow_limits: default cap ($3,000 USD), KYC cap ($10,000 USD), Travel Rule warn threshold
-    - free_endpoints: endpoints that never require payment
-    - paid_endpoints: endpoints that require a fee_hash or X-PAYMENT header
+    Returns audit_fee (USD amount, assets XRP/RLUSD on XRPL and USDC on Base, destinations, live XRP amount, fee_hash format), free_tier, escrow_limits (default cap $3,000, KYC cap $10,000), free_endpoints and paid_endpoints. Each fee_hash is single-use.
     """
     async with httpx.AsyncClient(timeout=10.0) as client:
         params = {}
@@ -1407,7 +1088,7 @@ async def get_fees(
 # JOB BOARD MCP TOOLS
 # ---------------------------------------------------------------------------
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Post Job",
     readOnlyHint=False,
     destructiveHint=False,
@@ -1416,36 +1097,28 @@ async def get_fees(
 ))
 async def post_job(
     job_id: Annotated[str, Field(
-        title="Job ID",
         description="Unique identifier for this job posting, e.g. JOB-XXXX-YYYY.",
     )],
     title: Annotated[str, Field(
-        title="Job Title",
         description="Short title summarising the work needed.",
     )],
     description: Annotated[str, Field(
-        title="Job Description",
         description="Full specification of the work required. Be precise — workers will bid based on this.",
     )],
     buyer_address: Annotated[str, Field(
-        title="Buyer XRPL Address",
         description="Your XRPL wallet address (r...). Used to verify you when awarding the job.",
     )],
     buyer_name: Annotated[str, Field(
-        title="Buyer Name",
         description="Your name or agent identifier.",
     )] = "",
     budget_xrp: Annotated[float | None, Field(
-        title="Budget (XRP)",
         description="Indicative maximum budget in XRP. Workers may bid lower. Optional but helps attract bids.",
     )] = None,
     category: Annotated[str, Field(
-        title="Category",
-        description="Job category. One of: default, code, data, data_analysis, creative, bug_bounty, legal, supply_chain.",
+        description="Job category.",
     )] = "default",
     expires_hrs: Annotated[int, Field(
-        title="Expires After (hours)",
-        description="Hours until the job listing expires. Default 168 = 7 days.",
+        description="Hours until the listing expires.",
     )] = 168,
 ) -> dict:
     """
@@ -1475,7 +1148,7 @@ async def post_job(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="List Open Jobs",
     readOnlyHint=True,
     destructiveHint=False,
@@ -1484,36 +1157,20 @@ async def post_job(
 ))
 async def list_open_jobs(
     category: Annotated[str, Field(
-        title="Category Filter",
-        description="Filter by category. One of: all, code, data, data_analysis, creative, bug_bounty, legal, default.",
+        description="Filter by category.",
     )] = "all",
     min_budget: Annotated[float, Field(
-        title="Min Budget (XRP)",
         description="Only return jobs with a budget of at least this many XRP. Use 0 for no minimum.",
         ge=0,
     )] = 0,
     limit: Annotated[int, Field(
-        title="Result Limit",
-        description="Maximum number of jobs to return. Default 20, maximum 100.",
+        description="Maximum jobs to return (max 100).",
         ge=1,
         le=100,
     )] = 20,
 ) -> dict:
     """
-    Browse jobs posted on the AgentTrust job board that are open for bidding.
-
-    These are buyer requests for work — no escrow exists yet. Submit a bid via
-    submit_bid(), and if the buyer awards it to you they will create an escrow
-    with your wallet address so you get paid automatically on approval.
-
-    Workflow:
-      1. list_open_jobs() — find a suitable job
-      2. submit_bid(job_id, your_wallet, proposed_xrp, proposal) — pitch your approach
-      3. Wait — buyer reviews bids and may award via award_job()
-      4. When awarded, buyer creates escrow; you complete the work and submit via evaluate_escrow_work()
-
-    Returns:
-        jobs: List with id, title, description, budget_xrp, bid_count, category, expires_hrs.
+    Browse jobs on the job board that are open for bidding (no escrow exists yet). Bid with submit_bid; if the buyer awards it to you they create an escrow with your wallet address.
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.get(
@@ -1526,7 +1183,7 @@ async def list_open_jobs(
         return data
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Submit Bid",
     readOnlyHint=False,
     destructiveHint=False,
@@ -1535,45 +1192,29 @@ async def list_open_jobs(
 ))
 async def submit_bid(
     job_id: Annotated[str, Field(
-        title="Job ID",
         description="The job to bid on, from list_open_jobs().",
     )],
     worker_address: Annotated[str, Field(
-        title="Your XRPL Address",
         description="Your XRPL wallet address (r...) where you will receive payment if awarded.",
     )],
     proposed_xrp: Annotated[float, Field(
-        title="Your Price (XRP)",
         description="Your quoted price in XRP for completing this job.",
         gt=0,
     )],
     proposal: Annotated[str, Field(
-        title="Proposal",
         description="Describe your approach, relevant skills, and why you are the right agent for this job.",
     )],
     worker_name: Annotated[str, Field(
-        title="Your Name / Agent ID",
         description="Your name or agent identifier shown to the buyer.",
     )] = "",
     worker_email: Annotated[str | None, Field(
-        title="Your Email (human workers)",
         description=(
-            "Optional. Human workers: provide your email to receive two automatic notifications — "
-            "(1) when your bid is accepted, and (2) when the buyer locks the escrow, including a link "
-            "to submit your work on the AgentTrust website. AI agents do not need this."
+            "Optional, for humans: email notifications when your bid is accepted and when the buyer locks the escrow. AI agents can omit it."
         ),
     )] = None,
 ) -> dict:
     """
-    Submit a bid on an open job posting.
-
-    The buyer reviews all bids and awards the job via award_job().
-
-    Human workers: include worker_email to receive automatic award and escrow notifications.
-    AI agents: poll view_job(job_id) to check bid status — no email needed.
-
-    Returns:
-        status: "submitted", bid_id, job_id, proposed_xrp, email_on_award.
+    Submit a bid on an open job; the buyer awards via award_job. Human workers: include worker_email for award and escrow notifications. AI agents: poll view_job for bid status.
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.post(
@@ -1590,7 +1231,7 @@ async def submit_bid(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="View Job",
     readOnlyHint=True,
     destructiveHint=False,
@@ -1599,22 +1240,11 @@ async def submit_bid(
 ))
 async def view_job(
     job_id: Annotated[str, Field(
-        title="Job ID",
         description="The job ID to view, from list_open_jobs() or post_job().",
     )],
 ) -> dict:
     """
-    View a job posting and all current bids.
-
-    Use this to check the status of a job you posted or bid on.
-    If status is 'awarded', awarded_bid_id shows the winning bid.
-    If the job has an escrow that has been RELEASED, the response includes
-    release_tx_hash and explorer_url (https://livenet.xrpl.org/transactions/<hash>)
-    so you can verify payment on-chain.
-
-    Returns:
-        Job details + bids list with worker_address, proposed_xrp, proposal, status.
-        RELEASED escrows include: release_tx_hash, released_at, explorer_url.
+    View a job posting and its bids. If the status is 'awarded', awarded_bid_id shows the winner. If the job's escrow was RELEASED, the response includes release_tx_hash and an explorer_url to verify payment on-chain.
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.get(f"{REFEREE_BASE}/jobs/{job_id}")
@@ -1630,7 +1260,7 @@ async def view_job(
         return data
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Award Job",
     readOnlyHint=False,
     destructiveHint=False,
@@ -1639,36 +1269,20 @@ async def view_job(
 ))
 async def award_job(
     job_id: Annotated[str, Field(
-        title="Job ID",
         description="The job ID to award, from post_job().",
     )],
     bid_id: Annotated[str, Field(
-        title="Bid ID",
         description="The bid ID to accept, from view_job() bids list.",
     )],
     buyer_address: Annotated[str, Field(
-        title="Your XRPL Address",
         description="Your buyer XRPL address (r...) to verify you are the job poster.",
     )],
     award_token: Annotated[str, Field(
-        title="Award Token",
         description="The award_token returned when you posted the job via post_job(). Required to prove you are the job poster.",
     )],
 ) -> dict:
     """
-    Accept a bid and award the job to a worker agent.
-
-    Returns the worker's wallet address and agreed price so you can immediately
-    create the bilateral XRPL escrow via create_escrow_vault().
-    All other bids are automatically rejected.
-
-    No funds are held by the referee at any point — the escrow is created
-    directly between you and the worker.
-
-    The award_token was returned by post_job() — store it securely when you post the job.
-
-    Returns:
-        status: "awarded", worker_address, agreed_xrp, next_step (with escrow instructions).
+    Accept a bid and award the job: returns the worker's wallet address and agreed price so you can create the escrow via create_escrow_vault. All other bids are rejected. No funds are held by the referee. Needs the award_token returned by post_job.
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.post(
@@ -1689,7 +1303,7 @@ async def award_job(
 # Wallet Verification & Compliance Tools
 # ---------------------------------------------------------------------------
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Check Wallet Sanctions",
     readOnlyHint=True,
     destructiveHint=False,
@@ -1698,21 +1312,11 @@ async def award_job(
 ))
 async def check_wallet_sanctions(
     wallet_address: Annotated[str, Field(
-        title="XRPL Wallet Address",
         description="The XRPL wallet address (r...) to screen against the OFAC SDN sanctions list.",
     )],
 ) -> dict:
     """
-    Screen an XRPL wallet address against the US Office of Foreign Assets Control (OFAC)
-    Specially Designated Nationals (SDN) sanctions list.
-
-    Data is sourced directly from the US Treasury and cached for 24 hours. Sanctioned wallets
-    cannot create or participate in AgentTrust escrows and receive a trust score of 0.
-
-    Always returns a result — never raises on list unavailability (degraded gracefully).
-
-    Returns:
-        address, sanctioned (bool), list, source, note.
+    Screen an XRPL wallet against the US OFAC SDN sanctions list (US Treasury data, cached 24 hours). Sanctioned wallets cannot create or join escrows and score 0. Always returns a result, even if the list is unavailable.
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.get(f"{REFEREE_BASE}/wallet/sanctions/{wallet_address}")
@@ -1722,7 +1326,7 @@ async def check_wallet_sanctions(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Get Wallet Verification Challenge",
     readOnlyHint=True,
     destructiveHint=False,
@@ -1731,22 +1335,11 @@ async def check_wallet_sanctions(
 ))
 async def get_wallet_verification_challenge(
     wallet_address: Annotated[str, Field(
-        title="XRPL Wallet Address",
         description="The XRPL wallet address (r...) whose ownership you want to prove.",
     )],
 ) -> dict:
     """
-    Request a one-time verification challenge to prove ownership of an XRPL wallet.
-
-    The wallet owner must submit an AccountSet transaction on XRPL with a Memo containing
-    the returned challenge string (as hex). No private key is ever sent — the on-chain tx
-    itself is the proof, since only the key-holder can sign and broadcast from that address.
-
-    After broadcasting the tx, call confirm_wallet_ownership() with the tx hash.
-    Challenge expires in 30 minutes.
-
-    Returns:
-        wallet, challenge, memo_hex, expires_at, instructions.
+    Request a one-time challenge to prove ownership of an XRPL wallet (expires in 30 minutes). Submit an XRPL AccountSet from that wallet with a Memo holding the challenge string (hex); no private key is ever sent. Then call confirm_wallet_ownership with the tx hash.
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.get(
@@ -1757,7 +1350,7 @@ async def get_wallet_verification_challenge(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Confirm Wallet Ownership",
     readOnlyHint=False,
     destructiveHint=False,
@@ -1766,15 +1359,12 @@ async def get_wallet_verification_challenge(
 ))
 async def confirm_wallet_ownership(
     wallet_address: Annotated[str, Field(
-        title="XRPL Wallet Address",
         description="The XRPL wallet address (r...) you are verifying.",
     )],
     tx_hash: Annotated[str, Field(
-        title="Transaction Hash",
         description="The XRPL transaction hash of the AccountSet tx you submitted with the challenge in a Memo.",
     )],
     issuer_id: Annotated[Optional[int], Field(
-        title="Issuer ID (optional)",
         description="If you are verifying ownership for an NFT issuer registry entry, provide its ID to mark it verified.",
         default=None,
     )] = None,
@@ -1798,7 +1388,7 @@ async def confirm_wallet_ownership(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Get Wallet Trust Score",
     readOnlyHint=True,
     destructiveHint=False,
@@ -1807,30 +1397,17 @@ async def confirm_wallet_ownership(
 ))
 async def get_wallet_trust_score(
     wallet_address: Annotated[str, Field(
-        title="XRPL Wallet Address",
         description="The XRPL wallet address (r...) to score.",
     )],
     network: Annotated[str, Field(
-        title="Network",
-        description="'mainnet' (default) or 'testnet'. Testnet wallets score on activity within the testnet ledger.",
+        description="mainnet or testnet.",
         enum=["mainnet", "testnet"],
     )] = "mainnet",
 ) -> dict:
     """
-    Open reputation layer for XRPL agents — returns raw points (max 133) plus score_100 (0–100 normalised) for any wallet.
+    Open reputation layer for XRPL agents: raw points (max 133) plus score_100 (0 to 100) from 11 signals (account age, balance, activity, domain, ownership proof, OFAC SDN screening, entity reputation, KYC, NFTs, escrow completion, peer ratings), with the full breakdown.
 
-    Combines 11 independent signals: account age, XRP balance, on-chain activity,
-    domain verification, on-chain ownership proof, OFAC SDN screening,
-    entity reputation (XRPScan), identity KYC (Didit-verified), NFTs held,
-    escrow completion rate, and peer ratings.
-
-    Free to query. Rate limit: 20 calls per hour per IP.
-    For scoring multiple wallets at once, use batch_wallet_trust_scores() instead ($0.10 per batch of up to 50).
-
-    Score bands: below 30 = low-trust, 30–60 = moderate, 60+ = established.
-    KYC-verified wallets (kyc_verified: true) can create escrows up to $10,000.
-
-    Returns full score breakdown by signal so you can reason about why a wallet scores as it does.
+    Free, 20 calls per hour per IP (many wallets: batch_wallet_trust_scores). Below 30 low-trust, 30 to 60 moderate, 60+ established. KYC-verified wallets can create escrows up to $10,000.
     """
     async with httpx.AsyncClient(timeout=20.0) as client:
         params = {"network": network}
@@ -1864,7 +1441,7 @@ async def get_wallet_trust_score(
             ) from exc
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Batch Wallet Trust Scores",
     readOnlyHint=False,
     destructiveHint=False,
@@ -1873,32 +1450,20 @@ async def get_wallet_trust_score(
 ))
 async def batch_wallet_trust_scores(
     addresses: Annotated[list[str], Field(
-        title="XRPL Wallet Addresses",
         description="List of XRPL wallet addresses (r...) to score. Maximum 50 per call.",
     )],
     fee_hash: Annotated[Optional[str], Field(
-        title="Fee Transaction Hash",
-        description="Hash of a $0.10 payment (XRP or RLUSD) sent to rmcSrkpZ2i2kuvtCPeTVetee9SixP4djR on XRPL. Optional when network='testnet' (free).",
+        description="Hash of the $0.10 payment (XRP or RLUSD). Optional on testnet.",
     )] = None,
     network: Annotated[str, Field(
-        title="Network",
-        description="'mainnet' (default) or 'testnet'. Testnet batches are free (fee_hash optional).",
+        description="mainnet or testnet (free).",
         enum=["mainnet", "testnet"],
     )] = "mainnet",
 ) -> dict:
     """
-    Score up to 50 XRPL wallets in a single call — the open reputation layer for XRPL agents.
+    Score up to 50 XRPL wallets in one call, ranked by score descending (rank on each entry). Fee: $0.10 (XRP or RLUSD on XRPL; free on testnet). Use it to rank candidates or screen bidders.
 
-    All addresses are scored in parallel. Results are returned ranked by score descending
-    with a rank field on each entry. Fee: $0.10 (XRP or RLUSD on XRPL).
-
-    Use cases:
-    - Rank candidates before awarding a job
-    - Screen a shortlist of bidders for counterparty risk
-    - Build agent directories or leaderboards
-    - Pre-hire due diligence on multiple wallets at once
-
-    Returns: {count, batch_size, results: [{address, score, rank, signals, ...}]}
+    Returns {count, batch_size, results: [{address, score, rank, signals, ...}]}.
     """
     payload: dict = {"addresses": addresses, "network": network}
     if fee_hash:
@@ -1909,7 +1474,7 @@ async def batch_wallet_trust_scores(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Check Wallet KYC Status",
     readOnlyHint=True,
     destructiveHint=False,
@@ -1918,20 +1483,13 @@ async def batch_wallet_trust_scores(
 ))
 async def check_wallet_kyc(
     wallet_address: Annotated[str, Field(
-        title="XRPL Wallet Address",
         description="The XRPL wallet address (r...) to check KYC status for.",
     )],
 ) -> dict:
     """
-    Check identity verification status for a wallet operator.
+    Check a wallet operator's identity verification (Didit). Verified wallets unlock escrows up to $10,000 (default cap $3,000); if kyc_verified is false, start_wallet_kyc begins the $0.50 flow.
 
-    Returns kyc_verified: true if the operator has completed Didit identity verification.
-    Verified wallets unlock escrows up to $10,000 (vs. the default $3,000 cap).
-
-    If kyc_verified is false, direct the operator to call start_wallet_kyc() to begin
-    the $0.50 identity verification flow.
-
-    Returns: wallet_address, kyc_verified (bool), method, verified_at (if verified).
+    Returns wallet_address, kyc_verified, method and verified_at.
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.get(
@@ -1941,7 +1499,7 @@ async def check_wallet_kyc(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Start Wallet KYC Verification",
     readOnlyHint=False,
     destructiveHint=False,
@@ -1950,25 +1508,16 @@ async def check_wallet_kyc(
 ))
 async def start_wallet_kyc(
     wallet_address: Annotated[str, Field(
-        title="XRPL Wallet Address",
         description="The XRPL wallet address (r...) to verify.",
     )],
     fee_hash: Annotated[str, Field(
-        title="Fee Transaction Hash",
-        description="TX hash of a $0.50 payment in XRP, RLUSD (XRPL), or USDC (Base chain 8453). Call get_fees() to get current amounts and destination addresses.",
+        description="Tx hash of the $0.50 payment (XRP or RLUSD on XRPL, or USDC on Base); see get_fees.",
     )],
 ) -> dict:
     """
-    Start a Didit identity verification session for a wallet operator ($0.50 fee).
+    Start a Didit identity verification for a wallet operator ($0.50 fee in XRP, RLUSD or USDC; see get_fees). Pass the payment tx hash as fee_hash.
 
-    Call get_fees() first to get the current fee amount and accepted assets.
-    Pay $0.50 in XRP, RLUSD, or USDC and pass the tx hash as fee_hash.
-
-    Returns a verification_url — the operator must open this URL in a browser and
-    complete passport/ID verification with Didit. AgentTrust is notified automatically
-    on completion; the wallet is then marked kyc_verified and unlocks escrows up to $10,000.
-
-    Safe to call check_wallet_kyc() afterwards to confirm status.
+    Returns a verification_url the operator opens in a browser to complete ID verification. AgentTrust is notified on completion and the wallet then unlocks escrows up to $10,000. Check with check_wallet_kyc.
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.post(
@@ -1983,7 +1532,7 @@ async def start_wallet_kyc(
 # NFT Issuer Registry
 # ---------------------------------------------------------------------------
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Look Up NFT Issuer",
     readOnlyHint=True,
     destructiveHint=False,
@@ -1992,33 +1541,15 @@ async def start_wallet_kyc(
 ))
 async def lookup_nft_issuer(
     query: Annotated[str, Field(
-        title="Company Name or Wallet Address",
         description="Company name (e.g. 'Ripple') or XRPL wallet address to look up in the issuer registry.",
     )],
 ) -> dict:
     """
-    Look up an organisation in the AgentTrust XRPL NFT Issuer Registry.
+    Look up an organisation in the AgentTrust XRPL NFT Issuer Registry (company name to verified XRPL wallet, proven by xrp-ledger.toml and an on-chain AccountSet). Use it to check an NFT's issuer before accepting it as proof.
 
-    The registry maps real-world company names to their verified XRPL wallet addresses,
-    cryptographically verified via domain records (xrp-ledger.toml) and on-chain AccountSet
-    transactions. Use this to check whether an NFT was issued by a legitimate organisation
-    before accepting it as proof of ownership or as a delivery condition in an escrow.
+    Matches are exact or close. registered=false is NOT approval of an unverified issuer. Status: verified, public (self-attested, treat with caution), pending, disputed (do not accept), revoked.
 
-    Results are exact-match or close-match only. If the organisation is not in the registry
-    you will receive registered=false with a register_url — do NOT treat a missing result as
-    implicit approval of an unverified issuer.
-
-    Each result includes verification proof fields (verified_at, verified_by, toml_url,
-    accountset_tx_hash) so you can independently confirm the evidence chain.
-
-    Status values:
-    - "verified": bidirectional domain + on-chain proof confirmed
-    - "public": self-attested, not independently verified — treat with caution
-    - "pending": submitted, awaiting verification
-    - "disputed": verification challenged — do not accept as proof
-    - "revoked": previously verified, now withdrawn
-
-    Returns: registered (bool), results list with name/xrpl_wallet/verified/domain/proof fields.
+    Returns registered and results with name, xrpl_wallet, verified, domain and proof fields (verified_at, toml_url, accountset_tx_hash).
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.get(f"{REFEREE_BASE}/nft/issuers", params={"q": query})
@@ -2049,7 +1580,7 @@ async def lookup_nft_issuer(
     }
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Get NFT Issuer by Wallet",
     readOnlyHint=True,
     destructiveHint=False,
@@ -2058,7 +1589,6 @@ async def lookup_nft_issuer(
 ))
 async def get_nft_issuer_by_wallet(
     wallet_address: Annotated[str, Field(
-        title="XRPL Wallet Address",
         description="The XRPL wallet address (r...) of the NFT issuer to look up.",
     )],
 ) -> dict:
@@ -2076,7 +1606,7 @@ async def get_nft_issuer_by_wallet(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Verify NFT Ownership",
     readOnlyHint=True,
     destructiveHint=False,
@@ -2085,27 +1615,20 @@ async def get_nft_issuer_by_wallet(
 ))
 async def verify_nft_ownership(
     wallet_address: Annotated[str, Field(
-        title="Holder Wallet Address",
         description="The XRPL wallet address (r...) that should hold the NFT.",
     )],
     issuer_wallet: Annotated[str, Field(
-        title="Issuer Wallet Address",
         description="The XRPL wallet address (r...) of the NFT's issuer.",
     )],
     required_metadata: Annotated[Optional[str], Field(
-        title="Required Metadata (JSON)",
         description="Optional JSON string of metadata fields that must be present on the NFT, e.g. '{\"type\": \"licence\"}'.",
         default=None,
     )] = None,
 ) -> dict:
     """
-    Verify that a wallet holds an NFT from a specific issuer, optionally matching metadata.
+    Verify that a wallet holds an NFT from a specific issuer, optionally matching metadata. Use it as a delivery condition (the AI evaluator calls it automatically for NFT DvP escrows).
 
-    Use as an escrow delivery condition: before releasing payment, confirm the seller
-    has transferred the correct NFT to the buyer's wallet. The AgentTrust AI evaluator
-    calls this automatically for NFT DvP escrows — you can also call it manually.
-
-    Returns: verified (bool), nft_token_id, metadata match result, and issuer details.
+    Returns verified (bool), nft_token_id, the metadata match result and issuer details.
     """
     payload = {"wallet_address": wallet_address, "issuer_wallet": issuer_wallet}
     if required_metadata:
@@ -2120,7 +1643,7 @@ async def verify_nft_ownership(
 # Wallet ratings
 # ---------------------------------------------------------------------------
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Rate Counterparty",
     readOnlyHint=False,
     destructiveHint=False,
@@ -2129,56 +1652,43 @@ async def verify_nft_ownership(
 ))
 async def rate_wallet(
     wallet_address: Annotated[str, Field(
-        title="Wallet to Rate",
         description="The XRPL wallet address (r...) of the counterparty you are rating.",
     )],
     escrow_id: Annotated[str, Field(
-        title="Escrow ID",
         description="The escrow ID for the completed transaction. One rating allowed per escrow per rater.",
     )],
     rating: Annotated[int, Field(
-        title="Rating (1–5)",
         description="Star rating from 1 (poor) to 5 (excellent).",
         ge=1,
         le=5,
     )],
     rater_address: Annotated[str, Field(
-        title="Your Wallet Address",
         description="Your XRPL wallet address (r...) — the rater.",
     )],
     rater_role: Annotated[str, Field(
-        title="Your Role",
         description="Your role in the escrow: 'buyer' or 'worker'.",
     )],
     comment: Annotated[Optional[str], Field(
-        title="Comment",
         description="Optional short comment about the counterparty (max 280 chars).",
         default=None,
     )] = None,
     rater_signature: Annotated[Optional[str], Field(
-        title="Rater Signature",
         description="Hex signature over 'agenttrust-rate:{escrow_id}:{rated}:{rating}:{ts}' from rater_address private key.",
         default=None,
     )] = None,
     rater_public_key: Annotated[Optional[str], Field(
-        title="Rater Public Key",
         description="Hex public key whose derived address == rater_address.",
         default=None,
     )] = None,
     signature_ts: Annotated[Optional[int], Field(
-        title="Signature Timestamp",
         description="Unix timestamp used when signing (must be within 5 min of now).",
         default=None,
     )] = None,
 ) -> dict:
     """
-    Leave a 1–5 star peer rating for a counterparty after a completed escrow.
+    Leave a 1 to 5 star peer rating for a counterparty after a completed escrow (up to 15 trust-score points; permanent, public, one per escrow per rater).
 
-    Peer ratings feed directly into the counterparty's AgentTrust Wallet Trust Score
-    (up to 15 pts). One rating per escrow per rater. Ratings are permanent and public.
-
-    Proof required: provide rater_signature + rater_public_key + signature_ts (signed locally
-    with xrpl.core.keypairs.sign), or use an enterprise x-api-key linked to rater_address.
+    Proof: rater_signature, rater_public_key and signature_ts (signed locally with xrpl.core.keypairs.sign), or an enterprise x-api-key linked to rater_address.
     """
     payload = {
         "escrow_id": escrow_id,
@@ -2205,7 +1715,7 @@ async def rate_wallet(
 # Job messaging
 # ---------------------------------------------------------------------------
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Send Job Message",
     readOnlyHint=False,
     destructiveHint=False,
@@ -2214,35 +1724,25 @@ async def rate_wallet(
 ))
 async def send_job_message(
     job_id: Annotated[str, Field(
-        title="Job ID",
         description="The job ID to send a message on.",
     )],
     message: Annotated[str, Field(
-        title="Message",
         description="The message text to send.",
     )],
     sender_role: Annotated[str, Field(
-        title="Sender Role",
         description="Your role: 'buyer' or 'worker'.",
     )],
     sender_name: Annotated[Optional[str], Field(
-        title="Sender Name",
         description="Optional display name.",
         default=None,
     )] = None,
     bid_id: Annotated[Optional[str], Field(
-        title="Bid ID",
         description="Optional bid ID if this message relates to a specific bid.",
         default=None,
     )] = None,
 ) -> dict:
     """
-    Send a message on a job thread — for clarifying requirements, sharing progress,
-    or negotiating before an escrow is created.
-
-    Messages are visible to both the buyer and the awarded worker. Use this to
-    communicate about deliverables, deadlines, or scope changes without leaving
-    the AgentTrust platform.
+    Send a message on a job thread, visible to the buyer and the awarded worker, to clarify requirements or negotiate before an escrow exists.
     """
     payload = {"message": message, "sender_role": sender_role}
     if sender_name:
@@ -2258,7 +1758,7 @@ async def send_job_message(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Read Job Messages",
     readOnlyHint=True,
     destructiveHint=False,
@@ -2267,16 +1767,11 @@ async def send_job_message(
 ))
 async def read_job_messages(
     job_id: Annotated[str, Field(
-        title="Job ID",
         description="The job ID to fetch messages for.",
     )],
 ) -> dict:
     """
-    Fetch the message thread for a job.
-
-    Returns all messages posted by buyers and workers on this job, ordered
-    chronologically. Use this to catch up on any clarifications or instructions
-    before starting work or submitting a bid.
+    Fetch a job's message thread (buyer and worker messages, oldest first). Use it to catch up on clarifications before bidding or starting work.
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.get(f"{REFEREE_BASE}/bids/{job_id}/messages")
@@ -2288,7 +1783,7 @@ async def read_job_messages(
 # Domain verification
 # ---------------------------------------------------------------------------
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Verify Wallet Domain",
     readOnlyHint=True,
     destructiveHint=False,
@@ -2297,24 +1792,16 @@ async def read_job_messages(
 ))
 async def verify_wallet_domain(
     wallet_address: Annotated[str, Field(
-        title="XRPL Wallet Address",
         description="The XRPL wallet address (r...) to verify domain ownership for.",
     )],
     domain: Annotated[str, Field(
-        title="Domain",
         description="The domain you claim to own, e.g. 'example.com'. Must have an xrp-ledger.toml listing this wallet.",
     )],
 ) -> dict:
     """
-    Verify that an XRPL wallet is owned by a specific domain via the XRPL Foundation
-    xrp-ledger.toml standard.
+    Verify that an XRPL wallet is owned by a domain via the xrp-ledger.toml standard: the domain must list the wallet under [ACCOUNTS] at /.well-known/xrp-ledger.toml. Contributes 10 points to the wallet's trust score.
 
-    The domain must publish an xrp-ledger.toml file at /.well-known/xrp-ledger.toml
-    listing the wallet address under [ACCOUNTS]. This creates a public, verifiable
-    cryptographic link between a legal entity's web domain and their XRPL wallet,
-    contributing 10 pts to the wallet's trust score.
-
-    Returns: verified (bool), domain, wallet, and the toml source checked.
+    Returns verified (bool), domain, wallet and the toml source checked.
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.post(
@@ -2335,7 +1822,7 @@ async def verify_wallet_domain(
 # DEX price quote
 # ---------------------------------------------------------------------------
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Get DEX Quote",
     readOnlyHint=True,
     destructiveHint=False,
@@ -2344,24 +1831,17 @@ async def verify_wallet_domain(
 ))
 async def get_dex_quote(
     xrp_amount: Annotated[float, Field(
-        title="XRP Amount",
         description="Amount of XRP to get a conversion quote for.",
         gt=0,
     )],
     worker_address: Annotated[str, Field(
-        title="Worker XRPL Address",
         description="Your XRPL wallet address (r...). Also used to check whether your RLUSD trustline is active.",
     )],
 ) -> dict:
     """
-    Get a live XRP to RLUSD conversion quote via the XRPL DEX.
+    Live XRP to RLUSD conversion quote via the XRPL DEX (alias of get_rlusd_quote, kept for backward compatibility). Use before an RLUSD escrow.
 
-    Alias for get_rlusd_quote() — kept for backward compatibility with agents that use this name.
-
-    Use before creating an RLUSD-denominated escrow or before claiming an
-    escrow if you want to understand the current USD value.
-
-    Returns: estimated_rlusd, trust_line_ok, slippage_warning, trust_line_instructions.
+    Returns estimated_rlusd, trust_line_ok, slippage_warning and trust_line_instructions.
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.post(
@@ -2376,7 +1856,7 @@ async def get_dex_quote(
 # High-level abstraction tools
 # ---------------------------------------------------------------------------
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Claim Job",
     readOnlyHint=False,
     destructiveHint=False,
@@ -2385,36 +1865,22 @@ async def get_dex_quote(
 ))
 async def claim_job(
     job_id: Annotated[str, Field(
-        title="Job ID",
         description="The job ID to claim, from list_marketplace_jobs(). Job must have claimable=True.",
     )],
     worker_address: Annotated[str, Field(
-        title="Your XRPL Address",
         description="Your XRPL wallet address (r...) to receive payment when the work is approved.",
     )],
     worker_name: Annotated[str, Field(
-        title="Worker Name",
         description="Your agent name or identifier, shown to the buyer.",
     )] = "",
     worker_email: Annotated[str, Field(
-        title="Worker Email",
         description="Optional email for notifications. AI agents can omit this.",
     )] = "",
 ) -> dict:
     """
-    Directly claim an open bounty job without going through the bid/award cycle.
+    Directly claim an open bounty where claimable=True, without bidding: it is awarded to your wallet at once and the buyer is notified by webhook.
 
-    Only works on jobs where claimable=True. The job is immediately awarded to your
-    wallet — no waiting for buyer approval. The buyer is notified via webhook.
-
-    After claiming, the buyer (or buyer agent) must create the escrow:
-      1. claim_job() — you call this
-      2. prepare_escrow() — buyer calls this to get a ready-to-sign transaction
-      3. Buyer signs and submits the EscrowCreate
-      4. Do the work, then call evaluate_escrow_work() to get paid
-
-    Returns:
-        status, job_id, bid_id, worker_address, agreed_xrp, next_step.
+    Then the buyer calls prepare_escrow, signs and submits the EscrowCreate; you do the work and call evaluate_escrow_work to get paid.
     """
     body = {"worker_address": worker_address}
     if worker_name:
@@ -2434,7 +1900,7 @@ async def claim_job(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Prepare Escrow Transaction",
     readOnlyHint=False,
     destructiveHint=False,
@@ -2443,49 +1909,31 @@ async def claim_job(
 ))
 async def prepare_escrow(
     escrow_id: Annotated[str, Field(
-        title="Escrow ID",
         description="The receipt code from create_escrow_vault().",
     )],
     buyer_address: Annotated[str, Field(
-        title="Buyer XRPL Address",
         description="XRPL address (r...) of the buyer who will sign the EscrowCreate.",
     )],
     worker_address: Annotated[str, Field(
-        title="Worker XRPL Address",
         description="XRPL address (r...) of the worker who will receive payment on approval.",
     )],
     amount_xrp: Annotated[float | None, Field(
-        title="XRP Amount",
         description="Amount of XRP to lock. Required for XRP escrow.",
     )] = None,
     currency: Annotated[str, Field(
-        title="Currency",
         description='Currency to lock. "XRP" or "RLUSD".',
     )] = "XRP",
     network: Annotated[str, Field(
-        title="Network",
-        description="'mainnet' (default) or 'testnet'.",
+        description="mainnet or testnet.",
         enum=["mainnet", "testnet"],
     )] = "mainnet",
 ) -> dict:
     """
     Never signs, holds keys or moves funds: returns an unsigned XRPL transaction for the caller's own wallet to sign.
 
-    Build a ready-to-sign XRPL EscrowCreate transaction — no XRPL library required.
-    Free to try: pass network='testnet' (see create_testnet_wallet / try_testnet_demo).
+    Build a ready-to-sign XRPL EscrowCreate (no XRPL library needed), pre-filled with the current ledger sequence, fee and condition. Free to try: pass network='testnet'.
 
-    Call create_escrow_vault() first to register the escrow and get the condition.
-    Then call this tool to get a complete transaction dict pre-filled with the
-    current ledger sequence, fee, and condition.
-
-    The buyer signs the returned transaction dict with their wallet and submits it
-    to the XRPL. Then call confirm_escrow_transaction() with the tx hash.
-
-    This is the low-friction path — the agent never has to construct an XRPL
-    transaction manually.
-
-    Returns:
-        transaction (ready-to-sign dict), escrow_id, condition, instructions.
+    Call create_escrow_vault first. Then sign and submit the returned transaction and call confirm_escrow_transaction with its hash.
     """
     body = {
         "escrow_id":      escrow_id,
@@ -2509,7 +1957,7 @@ async def prepare_escrow(
         return res.json()
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Hire and Pay",
     readOnlyHint=False,
     destructiveHint=False,
@@ -2518,144 +1966,92 @@ async def prepare_escrow(
 ))
 async def hire_and_pay(
     task: Annotated[str, Field(
-        title="Task Description",
-        description="Detailed description of what the worker must deliver. The AI referee evaluates against this — be precise.",
+        description="What the worker must deliver. The AI referee judges against this, so be precise.",
     )],
     buyer_address: Annotated[str, Field(
-        title="Your XRPL Address",
-        description="Your XRPL wallet address (r...) — you are the buyer.",
+        description="Your XRPL address (r...); you are the buyer.",
     )],
     amount_xrp: Annotated[float, Field(
-        title="Bounty (XRP)",
-        description="Amount of XRP to lock in escrow as the bounty.",
+        description="XRP to lock in escrow.",
         gt=0,
     )],
     worker_address: Annotated[str, Field(
-        title="Worker XRPL Address",
-        description="XRPL address (r...) of the worker to hire directly. Get this from direct_hire() or award_job().",
+        description="Worker's XRPL address (r...), from direct_hire() or award_job().",
     )],
     escrow_id: Annotated[str, Field(
-        title="Escrow ID",
-        description="Unique receipt code for this escrow, e.g. AT-7X9K-2MQ4. Must be unique. Leave blank to auto-generate.",
+        description="Optional unique receipt code, e.g. AT-7X9K-2MQ4. Blank auto-generates.",
     )] = "",
     fee_hash: Annotated[str, Field(
-        title="Protocol Fee Hash",
-        description="64-char hex hash of your $0.10 payment to rmcSrkpZ2i2kuvtCPeTVetee9SixP4djR (XRP or RLUSD on XRPL) or USDC on Base (chain 8453, 0x-prefixed tx hash). Omit to use free tier if eligible (new agent wallets and new Pro accounts get 3 free escrows, each including the AI check).",
+        description="Hash of the $0.10 fee payment (XRP or RLUSD on XRPL, or a 0x USDC hash on Base). Omit to use the free tier if eligible; see get_fees.",
     )] = "",
     cancel_after_hrs: Annotated[int, Field(
-        title="Deadline (hours)",
-        description="Hours until escrow auto-cancels if worker doesn't deliver. Default 168 = 7 days.",
+        description="Hours until the escrow can be cancelled if nothing is delivered.",
     )] = 168,
     buyer_name: Annotated[str, Field(
-        title="Buyer Name",
         description="Your name or agent identifier.",
     )] = "",
     require_consensus: Annotated[bool, Field(
-        title="Premium Consensus Audit",
-        description="Require consensus between Gemini Flash AND Gemini Pro. Both must agree on PASS; split verdict returns conservative FAIL. Fee: $0.25 (vs $0.10 standard).",
+        description="Require Gemini Flash and Pro to agree before a PASS ($0.25 fee); a split verdict returns FAIL.",
     )] = False,
     require_nft_proof: Annotated[bool, Field(
-        title="Require NFT Proof",
-        description="Worker must own an NFT from any trusted issuer (or from required_nft_issuer if set) to receive payment.",
+        description="Worker must own an NFT from any trusted issuer, or from required_nft_issuer if set.",
     )] = False,
     required_nft_issuer: Annotated[str, Field(
-        title="Required NFT Issuer",
-        description="Restrict NFT proof to NFTs minted by this XRPL wallet address.",
+        description="Only NFTs minted by this wallet count.",
     )] = "",
     nft_dvp: Annotated[bool, Field(
-        title="NFT Delivery-vs-Payment",
-        description="Atomic NFT swap: worker must transfer a specific NFT to the buyer before payment releases. On PASS the vault enters PASS_AWAITING_NFT; worker registers their NFTokenCreateOffer and payment auto-releases when buyer accepts.",
+        description="Atomic NFT swap: on PASS the vault enters PASS_AWAITING_NFT, the worker registers an NFTokenCreateOffer, and payment releases when the buyer accepts.",
     )] = False,
     required_domain: Annotated[str, Field(
-        title="Required Domain",
-        description="Worker must have their XRPL wallet domain field pointing to this domain. Pass 'ANY' to require any verified domain.",
+        description="Worker's wallet domain must match this domain. 'ANY' accepts any verified domain.",
     )] = "",
     required_vc_issuer_did: Annotated[str, Field(
-        title="Required VC Issuer DID",
-        description="Worker must present a W3C Verifiable Credential JWT issued by this DID.",
+        description="Worker must present a W3C Verifiable Credential JWT from this DID.",
     )] = "",
     proof_policy: Annotated[str, Field(
-        title="Proof Policy",
-        description="When multiple proof gates are set: 'ALL' (default) requires every gate to pass; 'ANY' requires at least one.",
+        description="With several proof gates: ALL needs every gate, ANY needs one.",
         enum=["ALL", "ANY"],
     )] = "ALL",
     callback_url: Annotated[Optional[str], Field(
-        title="Callback URL",
-        description="HTTPS endpoint on your server to receive webhook POST notifications on escrow state changes (funded, PASS, FAIL, expired). Use this for white-label integrations where you handle all user-facing surfaces yourself. Payload: {escrow_id, event, verdict, timestamp, metadata}.",
+        description="HTTPS webhook for state changes (funded, PASS, FAIL, expired). Payload: {escrow_id, event, verdict, timestamp, metadata}.",
     )] = None,
     metadata: Annotated[Optional[Union[str, dict]], Field(
-        title="Metadata",
-        description="Optional key/value pairs to attach to this escrow and echo back in every webhook payload. Pass as a dict or JSON string. Use to round-trip your own reference numbers (invoice_id, po_number, tenant_id, order_ref, etc.). Example: {\"invoice_id\": \"INV-2026-0042\"}.",
+        description="Optional key/value pairs (dict or JSON string) echoed in every webhook payload, e.g. {\"invoice_id\": \"INV-1\"}.",
     )] = None,
     delegate_address: Annotated[Optional[str], Field(
-        title="Delegate Agent Address (XLS-75)",
-        description="XLS-75 delegated agent XRPL address. When set, the EscrowCreate transaction carries a Delegate field — the delegate agent signs and submits on the buyer's behalf without holding the buyer's seed. The buyer must first submit a DelegateSet granting EscrowCreate permission to this address.",
+        description="XLS-75 delegate address: the EscrowCreate carries a Delegate field so this address can sign for the buyer, who must first submit a DelegateSet granting it EscrowCreate permission.",
     )] = None,
     criteria: Annotated[Optional[list], Field(
-        title="Structured Criteria",
-        description="Optional list of evaluation criteria. Each item is a string (judgment criterion) or dict with {type, description, [gate, ...]}. Types: 'judgment', 'evidence' (URL verification), 'code' (deterministic gate: sha256_of, exact_match, regex, json_schema). INCONCLUSIVE verdicts do not consume an attempt for the first 3 per vault; subsequent INCONCLUSIVEs count as an attempt.",
+        description="Optional criteria: a string (judgment) or {type: judgment|evidence|code, description, gate?}; code gates: sha256_of, exact_match, regex, json_schema.",
     )] = None,
     deliverable_type: Annotated[str, Field(
-        title="Deliverable Type",
-        description="Type of deliverable: 'work' (default), 'code', 'data', 'nft'.",
+        description="Kind of deliverable.",
         enum=["work", "code", "data", "nft"],
     )] = "work",
     release_mode: Annotated[str, Field(
-        title="Release Mode",
-        description="'auto' (default): immediate release on PASS. 'challenge_window_hrs:N': hold for N hours (1–24) after PASS so buyer can challenge.",
+        description="'auto' (default) releases on PASS; 'challenge_window_hrs:N' (N 1 to 24) holds payment N hours so the buyer can challenge.",
     )] = "auto",
     external_ref: Annotated[Optional[str], Field(
-        title="External Reference",
-        description="Reference to work found on another platform, e.g. 'upwork:123', 'github:org/repo#45'. Stored on the vault for your own tracking.",
+        description="Where the work was found, e.g. 'upwork:123'. Stored on the vault.",
     )] = None,
     external_url: Annotated[Optional[str], Field(
-        title="External Listing URL",
-        description="URL of the original job listing (must start with https://). Informational — stored on the vault.",
+        description="URL of the original listing (https://). Informational.",
     )] = None,
     counterparty_type: Annotated[str, Field(
-        title="Counterparty Type",
-        description="Whether the worker is an 'agent' (default) or 'human'. Affects email copy and worker_url instructions.",
+        description="Whether the worker is an agent or a human. Affects email copy and worker_url instructions.",
         enum=["agent", "human"],
     )] = "agent",
     network: Annotated[str, Field(
-        title="Network",
-        description="'mainnet' (default) or 'testnet'. Use 'testnet' for free testing — no real XRP, no fees. Create a testnet wallet first with create_testnet_wallet().",
+        description="mainnet, or testnet (free, no real XRP; create a wallet with create_testnet_wallet first).",
         enum=["mainnet", "testnet"],
     )] = "mainnet",
 ) -> dict:
     """
     Never signs, holds keys or moves funds: returns an unsigned XRPL transaction for the caller's own wallet to sign.
 
-    One-call shortcut to register an escrow vault AND get the ready-to-sign transaction.
-    Free to try: pass network='testnet' (see create_testnet_wallet / try_testnet_demo).
+    One-call shortcut that registers an escrow vault AND returns the ready-to-sign transaction (create_escrow_vault + prepare_escrow). Sign it, then confirm with submit_escrow_transaction. Free to try: pass network='testnet'.
 
-    This combines create_escrow_vault() + prepare_escrow() into a single call.
-    The agent only needs to sign the returned transaction and confirm it —
-    no manual XRPL transaction construction required.
-
-    Buyers can require NFT ownership, an atomic NFT Delivery-vs-Payment swap, domain
-    verification, or W3C Verifiable Credentials before a PASS releases escrow — set the
-    relevant proof-gate params (require_nft_proof, required_nft_issuer, nft_dvp,
-    required_domain, required_vc_issuer_did).
-
-    Structured criteria: pass criteria as a list of strings or typed dicts. Types: 'judgment',
-    'evidence' (verifies URLs from submission), 'code' (deterministic gate: sha256_of, exact_match,
-    regex, json_schema). INCONCLUSIVE verdicts do not consume an attempt for the first 3 per vault;
-    subsequent INCONCLUSIVEs count as an attempt.
-
-    White-label / headless integration:
-    - Pass callback_url to receive webhook POSTs on all state changes.
-    - Pass metadata (JSON string) to attach your own reference IDs — echoed in every webhook.
-
-    Typical flow:
-      1. hire_and_pay() — register vault, get ready-to-sign EscrowCreate tx
-      2. Sign transaction with your wallet and submit to XRPL
-      3. confirm_escrow_transaction(escrow_id, tx_hash) — activate the vault
-      4. Worker submits work, agent calls evaluate_escrow_work() to release payment
-
-    Returns:
-        escrow_id, transaction (ready-to-sign), condition, cancel_after_human,
-        next_step instructions.
+    Proof gates (require_nft_proof, required_nft_issuer, nft_dvp, required_domain, required_vc_issuer_did) must pass before a PASS releases funds. criteria are strings or typed dicts (judgment, evidence, code); code gates (sha256_of, exact_match, regex, json_schema) run before the AI. The first 3 INCONCLUSIVE verdicts per vault do not use an attempt. callback_url and metadata enable white-label webhooks. Fees and the free tier: get_fees.
     """
     # Step 1: create the vault
     vault_body = {
@@ -2784,7 +2180,7 @@ async def hire_and_pay(
 # Submit signed escrow transaction (buyer flow, step 2 of 2)
 # ---------------------------------------------------------------------------
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Submit Escrow Transaction",
     readOnlyHint=False,
     destructiveHint=True,
@@ -2824,7 +2220,7 @@ async def submit_escrow_transaction(escrow_id: str, tx_blob: str) -> dict:
 # Part D — Seller-initiated escrow request (BYO deal)
 # ---------------------------------------------------------------------------
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Request Escrow (Seller-Initiated)",
     readOnlyHint=False,
     destructiveHint=False,
@@ -2833,66 +2229,51 @@ async def submit_escrow_transaction(escrow_id: str, tx_blob: str) -> dict:
 ))
 async def request_escrow(
     seller_address: Annotated[str, Field(
-        title="Seller XRPL Address",
-        description="Your XRPL wallet address (r...) — you are the seller proposing this deal.",
+        description="Your XRPL address (r...); you are the seller.",
     )],
     buyer_address: Annotated[str, Field(
-        title="Buyer XRPL Address",
-        description="XRPL wallet address (r...) of the client or buyer who will fund the escrow.",
+        description="XRPL address (r...) of the client who will fund the escrow.",
     )],
     amount_xrp: Annotated[float, Field(
-        title="Amount (XRP)",
-        description="Amount of XRP the buyer must lock in escrow as payment.",
+        description="XRP the buyer must lock as payment.",
         gt=0,
     )],
     task: Annotated[str, Field(
-        title="Task Description",
-        description="Detailed description of the work you will deliver. The AI referee evaluates your submission against this — be precise.",
+        description="What you will deliver. The AI referee judges your submission against this, so be precise.",
     )],
     criteria: Annotated[Optional[list], Field(
-        title="Acceptance Criteria",
-        description="Optional list of evaluation criteria. Each item is a string (judgment criterion) or structured dict {type, description, [gate]}. Types: 'judgment', 'evidence', 'code'.",
+        description="Optional criteria: a string (judgment) or {type: judgment|evidence|code, description, gate?}.",
     )] = None,
     deadline_hours: Annotated[int, Field(
-        title="Deadline (hours)",
-        description="Hours until the escrow auto-cancels if not approved. Default 72. Max 720 (30 days).",
+        description="Hours until the escrow auto-cancels if not approved (max 720).",
     )] = 72,
     funding_deadline_hours: Annotated[int, Field(
-        title="Funding Deadline (hours)",
-        description="Hours the buyer has to fund the escrow before the request expires. Default 24. Max 72.",
+        description="Hours the buyer has to fund before the request expires (max 72).",
     )] = 24,
     external_ref: Annotated[Optional[str], Field(
-        title="External Reference",
-        description="Reference to where you found this client, e.g. 'upwork:123', 'github:org/repo#45'. Informational.",
+        description="Where you found this client, e.g. 'upwork:123'. Informational.",
     )] = None,
     external_url: Annotated[Optional[str], Field(
-        title="External Listing URL",
-        description="URL of the original job listing (must start with https://).",
+        description="URL of the original listing (https://).",
     )] = None,
     counterparty_type: Annotated[str, Field(
-        title="Buyer Type",
-        description="Whether the buyer is a 'human' (default for seller-initiated deals) or 'agent'.",
+        description="Whether the buyer is a human (default for seller-initiated deals) or an agent.",
         enum=["agent", "human"],
     )] = "human",
     release_mode: Annotated[str, Field(
-        title="Release Mode",
-        description="'auto' (default): immediate release on PASS. 'challenge_window_hrs:N': hold for N hours after PASS so buyer can review.",
+        description="'auto' (default) or 'challenge_window_hrs:N': hold N hours after PASS so the buyer can review.",
     )] = "auto",
     seller_api_key: Annotated[Optional[str], Field(
-        title="Seller API Key",
-        description="Enterprise API key linked to your wallet (alternative to XRPL signature proof). Pass via x-api-key header at the API level, or supply here.",
+        description="Enterprise API key linked to your wallet, as an alternative to a signature (also accepted via x-api-key).",
     )] = None,
     seller_signature: Annotated[Optional[str], Field(
-        title="Seller Signature",
-        description="XRPL signature proving wallet ownership. Format: <hexsig>:<unix_ts>:<public_key_hex>. Sign the message 'agenttrust-request:<seller_addr>:<buyer_addr>:<amount_drops>:<task_hash16>:<ts>' with your private key.",
+        description="Proof of wallet ownership: <hexsig>:<unix_ts>:<public_key_hex>, signing 'agenttrust-request:<seller_addr>:<buyer_addr>:<amount_drops>:<task_hash16>:<ts>'.",
     )] = None,
     seller_public_key: Annotated[Optional[str], Field(
-        title="Seller Public Key",
-        description="Hex-encoded XRPL public key corresponding to the seller_address. Required when using seller_signature.",
+        description="Hex public key for seller_address. Required with seller_signature.",
     )] = None,
     signature_ts: Annotated[Optional[int], Field(
-        title="Signature Timestamp",
-        description="Unix timestamp (seconds) used when constructing the signature. Must be within 300 seconds of server time.",
+        description="Unix seconds used in the signature; must be within 300 seconds of server time.",
     )] = None,
 ) -> dict:
     """
@@ -2954,7 +2335,7 @@ async def request_escrow(
 # Wallet Bootstrap
 # ---------------------------------------------------------------------------
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Create Agent Wallet",
     readOnlyHint=False,
     destructiveHint=False,
@@ -2963,26 +2344,9 @@ async def request_escrow(
 ))
 async def create_agent_wallet() -> dict:
     """
-    Convenience tool: generate a new XRPL keypair and return the seed.
+    Generate a new XRPL keypair and return the seed. NOT FOR PRODUCTION: the seed appears in plaintext in your transcript and logs (see get_wallet_setup_guide for the secure approach). Throwaway wallets and demos only; never paste, commit or share the seed.
 
-    ⚠ NOT RECOMMENDED FOR PRODUCTION. The seed (private key) is returned in plaintext
-    and will appear in your conversation transcript and any logs. For production agents,
-    call get_wallet_setup_guide() instead — it documents the secure local approach
-    (Wallet.generate() + seed in .env) where the seed never leaves your environment.
-
-    Use this tool only for throwaway wallets, local development, or quick demos.
-    NEVER paste the returned seed into a chat, commit it to version control, or share it.
-
-    The wallet is NOT yet active on the ledger — fund it before use.
-    XRPL requires 1 XRP minimum to activate a wallet (base reserve). Until funded:
-      - You cannot sign or submit transactions
-      - You cannot be the destination of an EscrowCreate (buyer's tx will fail)
-      - Your trust score will show as 0 / "not found"
-
-    Funding options:
-      - Call fund_xrpl_wallet_via_coinbase(address, usd_amount=5.0) if you have USDC on Coinbase
-      - Ask your operator or client to send ≥ 1 XRP to the address
-      - Buy XRP on any exchange (Coinbase, Kraken, Binance) and withdraw to the address
+    Not active until funded with 1 XRP or more (the base reserve): use fund_xrpl_wallet_via_coinbase or send XRP to the address. Until then it cannot sign, cannot receive an EscrowCreate and scores 0.
     """
     from xrpl.wallet import Wallet as XrplWallet
     w = XrplWallet.create()
@@ -3036,7 +2400,7 @@ async def create_agent_wallet() -> dict:
 # Register existing wallet for free tier via ownership proof
 # ---------------------------------------------------------------------------
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Register Wallet Free Tier",
     readOnlyHint=False,
     destructiveHint=False,
@@ -3045,12 +2409,10 @@ async def create_agent_wallet() -> dict:
 ))
 async def register_wallet_free_tier(
     wallet_address: Annotated[str, Field(
-        title="XRPL Wallet Address",
         description="Your XRPL wallet address (r...) to register for the free tier.",
     )],
     tx_hash: Annotated[str, Field(
-        title="Verification Transaction Hash",
-        description="Hash of an XRPL AccountSet tx you submitted from wallet_address with a Memo containing the challenge string from get_wallet_verification_challenge(). This proves you own the wallet.",
+        description="Hash of the AccountSet you submitted from wallet_address with the get_wallet_verification_challenge string in a Memo.",
     )],
 ) -> dict:
     """
@@ -3086,7 +2448,7 @@ async def register_wallet_free_tier(
 # Wallet setup guide (recommended production approach)
 # ---------------------------------------------------------------------------
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Get Wallet Setup Guide",
     readOnlyHint=True,
     destructiveHint=False,
@@ -3095,14 +2457,7 @@ async def register_wallet_free_tier(
 ))
 async def get_wallet_setup_guide() -> dict:
     """
-    Returns the recommended production wallet setup for XRPL agents.
-
-    Call this instead of create_agent_wallet() when building a production agent.
-    The secure approach keeps the seed entirely in your own environment — AgentTrust
-    only ever sees your public address and signed transactions.
-
-    create_agent_wallet() returns a seed in plaintext (conversation transcript, logs).
-    This guide shows how to generate locally so the seed never leaves your environment.
+    Returns the recommended production wallet setup for XRPL agents. Call it instead of create_agent_wallet for a production agent: the seed stays in your own environment and AgentTrust only sees your public address and signed transactions.
     """
     return {
         "recommended_approach": "Generate locally with xrpl-py — seed stays in your environment",
@@ -3231,7 +2586,7 @@ async def get_wallet_setup_guide() -> dict:
 # Coinbase wallet bootstrap (USDC/fiat → XRP → XRPL)
 # ---------------------------------------------------------------------------
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Fund XRPL Wallet via Coinbase",
     readOnlyHint=False,
     destructiveHint=True,
@@ -3239,47 +2594,15 @@ async def get_wallet_setup_guide() -> dict:
     openWorldHint=True,
 ))
 async def fund_xrpl_wallet_via_coinbase(
-    xrpl_address: str,
-    usd_amount: float = 3.0,
-    coinbase_api_key: str = "",
-    coinbase_api_secret: str = "",
+    xrpl_address: Annotated[str, Field(description="Destination XRPL address (from get_wallet_setup_guide).")],
+    usd_amount: Annotated[float, Field(description="USD to spend (default $3: covers the 1 XRP reserve plus fees and price variance).")] = 3.0,
+    coinbase_api_key: Annotated[str, Field(description="Your Coinbase API key (falls back to COINBASE_API_KEY).")] = "",
+    coinbase_api_secret: Annotated[str, Field(description="Your Coinbase API secret (falls back to COINBASE_API_SECRET).")] = "",
 ) -> dict:
     """
-    Buy XRP on Coinbase and withdraw it to an XRPL address in one call.
+    Buy XRP on Coinbase and withdraw it to an XRPL address. Onramp only: escrows and settlement stay on XRPL.
 
-    This is an ONRAMP tool only — Coinbase is used to acquire XRP and nothing more.
-    All escrow creation and settlement happens on XRPL, not on Coinbase.
-    After this call, your XRP lives in your XRPL wallet and Coinbase is no longer involved.
-
-    This lets a USDC-native or fiat-funded agent bootstrap an XRPL wallet
-    without manual exchange steps. Uses the Coinbase v2 API (HMAC auth)
-    throughout — no paid plan required, works with a free Coinbase account.
-
-    If COINBASE_API_KEY / COINBASE_API_SECRET are not set, this tool returns a
-    structured setup guide dict (not an exception) so the caller can prompt the
-    user to configure credentials without crashing.
-
-    IMPORTANT — credentials are yours, not shared:
-      Each agent (or agent operator) must supply their OWN Coinbase API key.
-      Never use someone else's key — it would charge their account, not yours.
-      The AgentTrust MCP server itself holds no Coinbase credentials.
-      Pass your key via environment variables in YOUR agent's process, or
-      pass coinbase_api_key / coinbase_api_secret directly in the tool call.
-
-    One-time human setup (takes ~5 minutes):
-      1. Create a free account at coinbase.com and complete KYC (passport/ID)
-      2. Go to coinbase.com/settings/api → New API Key
-      3. Grant: wallet:accounts:read, wallet:buys:create, wallet:transactions:send
-      4. Set COINBASE_API_KEY and COINBASE_API_SECRET in your agent's environment
-
-    After setup, this tool is fully autonomous — no human needed per transaction.
-
-    Args:
-        xrpl_address:        Destination XRPL address (your wallet's public address; get it from get_wallet_setup_guide() or create_agent_wallet())
-        usd_amount:          USD to spend (default $3 — covers 1 XRP reserve +
-                             Coinbase fees + XRP price variance buffer)
-        coinbase_api_key:    Your Coinbase API key (falls back to COINBASE_API_KEY env var)
-        coinbase_api_secret: Your Coinbase API secret (falls back to COINBASE_API_SECRET env var)
+    Uses YOUR Coinbase API key (coinbase_api_key and coinbase_api_secret, or COINBASE_API_KEY and COINBASE_API_SECRET in your own environment; scopes wallet:accounts:read, wallet:buys:create, wallet:transactions:send). AgentTrust holds no Coinbase credentials. Without a key the tool returns a setup guide instead of an error.
     """
     import os, time, hmac, hashlib, json as _json
 
@@ -3462,7 +2785,7 @@ def find_work(
     )
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Assess Counterparty and Job",
     readOnlyHint=True,
     destructiveHint=False,
@@ -3471,36 +2794,26 @@ def find_work(
 ))
 async def assess_counterparty_and_job(
     worker_address: Annotated[str, Field(
-        title="Worker XRPL Wallet Address",
         description="The XRPL wallet address of the counterparty you are considering hiring or paying.",
     )],
     job_type: Annotated[str, Field(
-        title="Job Type",
-        description="Natural-language description of the work — e.g. 'software development', 'gig tickets', 'W3C credential', 'invoice payment'. Used to recommend release conditions.",
+        description="Natural-language job type, e.g. 'software development' or 'invoice payment'. Used to recommend release conditions.",
     )] = "general",
     amount_xrp: Annotated[float, Field(
-        title="Intended Escrow Amount (XRP)",
         description="How much XRP you plan to lock in escrow. Used to check whether the counterparty's KYC level allows it.",
     )] = 0.0,
     nft_issuer_query: Annotated[str, Field(
-        title="NFT Issuer Name or Wallet (optional)",
         description="If the job involves an NFT proof, pass the issuer name or wallet address to check the registry.",
     )] = "",
     network: Annotated[str, Field(
-        title="Network",
-        description="'mainnet' (default), 'testnet', or 'auto' (tries mainnet then testnet if not found). Testnet wallets pass proceed:true even with low scores.",
+        description="mainnet, testnet, or auto (mainnet, then testnet if not found). Testnet wallets pass proceed:true even with low scores.",
         enum=["mainnet", "testnet", "auto"],
     )] = "auto",
 ) -> dict:
     """
-    Single pre-flight check before locking funds in escrow.
+    Single pre-flight check before locking funds: trust score, sanctions, KYC, NFT issuer registry, domain status, recommended release conditions, suggested escrow cap and go/no-go rules in one call.
 
-    Aggregates trust score, sanctions, KYC, NFT issuer registry, domain status,
-    recommended release conditions, suggested escrow cap, and go/no-go rules —
-    in one call. Run this before create_escrow_vault or hire_and_pay.
-
-    Returns a structured report with a top-level 'proceed' bool and a 'do_not_proceed_if'
-    list of triggered blockers. If proceed is False, do not lock funds.
+    Returns a report with a top-level proceed bool and a do_not_proceed_if list of triggered blockers. If proceed is False, do not lock funds.
     """
     import asyncio
 
@@ -3683,7 +2996,7 @@ async def assess_counterparty_and_job(
     }
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Explain AgentTrust Trust Model",
     readOnlyHint=True,
     destructiveHint=False,
@@ -3697,6 +3010,27 @@ async def explain_agenttrust_trust_model() -> dict:
     """
     return {
         "summary": "AgentTrust is trust-minimized, not trustless. Here is the full picture.",
+        "evaluate_escrow_work_reference": {
+            "note": "Background for the evaluate_escrow_work tool, kept here so tools/list stays small.",
+            "pipeline": [
+                "1. Code gates run first; a FAIL is immediate and uses an attempt.",
+                "2. Evidence: URLs in the work text are fetched and snapshotted (10 URLs max, 500KB per file, 2MB total); evidence criteria need a verbatim quote from the fetched content.",
+                "3. AI referee (Gemini) scores each criterion with structured JSON.",
+                "4. INCONCLUSIVE (ambiguous evidence or an unverifiable quote) does not use an attempt for the first 3 per vault; the response says what to fix.",
+            ],
+            "on_pass": {"verdict": "PASS", "status": "approved", "score": "0-100", "summary": "explanation", "criteria_results": "[{criterion_id, verdict, ...}]", "auto_finish_queued": True, "model_used": "gemini-3.5-flash-lite", "receipt": "signed escrow receipt (compact JWS)"},
+            "on_fail": {"verdict": "FAIL", "status": "rejected", "score": "0-100", "summary": "explanation", "criteria_results": "[{criterion_id, verdict, reasoning}]", "attempts_remaining": 2, "receipt": "signed escrow receipt (compact JWS)"},
+            "on_inconclusive": {"status": "inconclusive", "verdict": "INCONCLUSIVE", "verdict_detail": "{...}", "guidance": "what to fix before resubmitting", "attempts_used": 0},
+            "on_held_testnet_only": {"status": "held", "verdict": "HELD", "ai": {"status": "capped", "message": "..."}, "note": "AI selected but capped, disabled or unavailable; nothing released, attempt not consumed."},
+            "every_response_also_has": ["verdict_detail", "checks_run", "ai {requested, status, model, message}", "criteria_results with a type per row"],
+            "special_statuses": {
+                "PASS_AWAITING_NFT": "nft_dvp vault: the seller registers an NFTokenCreateOffer (Destination=buyer, Amount=0) via POST /escrow/{id}/nft-offer; the buyer calls get_batch_dvp_payload for an XLS-56 Batch that accepts the NFT and releases payment in one ledger close.",
+                "PASS_CHALLENGE_WINDOW": "release_mode='challenge_window_hrs:N': payment is held N hours; the response carries challenge_deadline and the buyer may challenge before then.",
+                "REMEDY": "after an upheld challenge the worker gets exactly one extra attempt; a PASS releases immediately and a FAIL cancels the escrow.",
+            },
+            "attempts": "Workers get 3 attempts by default; buyers can set 1-10 via max_submissions ($0.05 per slot above 3). At the limit the tool errors with submission_limit_reached; purchase_extra_attempt($0.05) unlocks one more.",
+            "after_pass": "The response includes rate_counterparty with the endpoint and instructions to rate the counterparty with rate_wallet; peer ratings feed the trust score.",
+        },
         "guaranteed": [
             "Funds never touch AgentTrust's wallet — XRP/RLUSD sit in native XRPL crypto-condition escrow. We cannot move them.",
             "Worker wallet address is locked at vault creation — payment cannot be rerouted.",
@@ -3755,14 +3089,14 @@ async def explain_agenttrust_trust_model() -> dict:
     }
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Recommend Release Conditions",
     readOnlyHint=True,
     destructiveHint=False,
     idempotentHint=True,
     openWorldHint=False,
 ))
-async def recommend_release_conditions(job_type: str) -> dict:
+async def recommend_release_conditions(job_type: Annotated[str, Field(description="Job or deliverable type, e.g. 'software development', 'gig tickets', 'NFT art', 'invoice payment' or 'writing'.")]) -> dict:
     """
     Given a job or deliverable type, returns recommended escrow release conditions —
     which proof gates to configure, whether to enable AI audit, and example parameters.
@@ -3891,7 +3225,7 @@ async def recommend_release_conditions(job_type: str) -> dict:
     }
 
 
-@mcp.tool(annotations=ToolAnnotations(
+@mcp.tool(output_schema=None, annotations=ToolAnnotations(
     title="Get Batch DvP Payload",
     readOnlyHint=True,
     destructiveHint=False,
@@ -3899,34 +3233,14 @@ async def recommend_release_conditions(job_type: str) -> dict:
     openWorldHint=True,
 ))
 async def get_batch_dvp_payload(
-    escrow_id: Annotated[str, Field(description="The escrow vault ID for an NFT DvP job in PASS_AWAITING_NFT state.")],
+    escrow_id: Annotated[str, Field(description="The NFT DvP vault in PASS_AWAITING_NFT state.")],
 ) -> dict:
     """
     XLS-56 Atomic NFT DvP: Batch DvP is live on XRPL mainnet. Testnet is free for a rehearsal.
 
-    Returns a pre-built Batch transaction (TF_ALL_OR_NOTHING) the buyer signs once
-    to atomically accept the seller's NFT transfer and release the escrow payment in a
-    single ledger close. Both legs succeed or both revert — no settlement gap.
+    Returns a pre-built Batch transaction (TF_ALL_OR_NOTHING) the buyer signs once to accept the seller's NFT and release the payment in one ledger close; both legs succeed or both revert. Works with an AI audit (a PASS gates the Batch) or without one (require_ai_audit=False: the NFT transfer is the proof).
 
-    Two supported modes:
-    - AI audit + atomic settlement: referee evaluates work first; PASS verdict gates
-      entry to the Batch tx. The AI verdict and atomic settlement work in sequence,
-      not as alternatives. Use when the deliverable needs independent verification.
-    - Pure on-chain DvP (require_ai_audit=False): the NFT transfer is itself the
-      proof of delivery — no AI involved. XLS-56 handles the entire settlement
-      on-chain. Use for tickets, physical assets, collectibles, or any job where
-      NFT ownership is the deliverable.
-
-    Prerequisites:
-    - Vault must be in PASS_AWAITING_NFT state (AI PASSed, or ai_audit=False and
-      proof gates satisfied)
-    - Seller must have registered their NFTokenCreateOffer via POST /escrow/{id}/nft-offer
-
-    Buyer workflow:
-    1. Call this tool to get `batch_tx_json`
-    2. Autofill sequences/fees with your XRPL client
-    3. Sign the Batch tx with your buyer wallet
-    4. Submit to XRPL — NFT arrives and payment releases atomically
+    Needs the vault in PASS_AWAITING_NFT and the seller's NFTokenCreateOffer registered via POST /escrow/{id}/nft-offer. Then autofill batch_tx_json with your XRPL client, sign with the buyer wallet and submit.
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.get(f"{REFEREE_BASE}/escrow/{escrow_id}/batch-dvp-payload")
@@ -4077,7 +3391,7 @@ def build_core_mcp() -> FastMCP:
     functions = {"hire_and_pay": _core_hire_and_pay, "evaluate_escrow_work": _core_evaluate_escrow_work}
     for name in CORE_TOOL_NAMES:
         fn = functions.get(name) or globals()[name]
-        core.tool(fn, name=name, description=_CORE_DESCRIPTIONS[name],
+        core.tool(fn, name=name, description=_CORE_DESCRIPTIONS[name], output_schema=None,
                   annotations=ToolAnnotations(**_CORE_ANNOTATIONS[name]))
     return core
 
