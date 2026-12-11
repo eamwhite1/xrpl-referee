@@ -3397,3 +3397,8 @@ def build_core_mcp() -> FastMCP:
 
 
 core_mcp = build_core_mcp()
+
+# Read-only resources (v7.0.44): the same set on the full server and the core profile.
+from mcp_resources import register_resources as _register_resources  # noqa: E402
+_register_resources(mcp)
+_register_resources(core_mcp)
