@@ -153,9 +153,10 @@ def _wire_tools(server):
 def test_t149_tools_list_is_unchanged_by_the_resources():
     full, core = _wire_tools(M.mcp), _wire_tools(M.core_mcp)
     # Loaded the way the server loads it (referee first). Importing mcp_server first gives a different hash at the same
-    # size on main too; either way the output is byte-identical to main 7.0.43 (checked when this was written).
-    assert len(full) == 67_625 and hashlib.sha256(full.encode()).hexdigest() == "c02bac32e3e7ef899e125954cafe951544e819ff95973a71a6439e60dd5c472a"
-    assert len(core) == 9_169 and hashlib.sha256(core.encode()).hexdigest() == "7835d71ab91124a8afa73f7c2243ecc21290e086bb57c403b9d7cae8d5c47b15"
+    # size on main too. 7.0.45 re-pinned this on purpose: evaluate_escrow_work gained three optional worker-signature
+    # parameters and a longer evaluate_token description (the worker submit credential); nothing else moved.
+    assert len(full) == 68_367 and hashlib.sha256(full.encode()).hexdigest() == "8fb1935b20b7f42c887d32d45f7cbf276c5e07ef90cd5e845231d40afa230941"
+    assert len(core) == 9_158 and hashlib.sha256(core.encode()).hexdigest() == "377b17c6050eefb9a124ee0493e2f8b2d00fd9d44d318d0486764054f43ea397"
 
 
 def test_t149_resources_are_registered_on_the_stdio_server_too():

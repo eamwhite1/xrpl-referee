@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.44"
+APP_VERSION = "7.0.45"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -2588,6 +2588,7 @@ class EscrowVault(Base):
     release_attempts  = Column(Integer, default=0,  nullable=True)
     # Worker auth token — v2.8.0
     evaluate_token_hash  = Column(String,  nullable=True)   # SHA-256 of one-time evaluate token
+    worker_submit_token_hash = Column(String, nullable=True)  # SHA-256 of the worker's submit token (issued when the escrow is confirmed)
     # Part B Phase 1 — structured evaluation engine
     deliverable_type     = Column(String,  default="work")   # 'work' | 'nft' | 'code' | 'data'
     release_mode         = Column(String,  default="auto")   # 'auto' | 'challenge_window_hrs:N'
@@ -2705,6 +2706,7 @@ class Bid(Base):
     callback_url   = Column(String,   nullable=True)   # optional — agent webhook on award
     chat_token     = Column(String,   nullable=True)   # plaintext token for worker to access chat
     chat_token_hash= Column(String,   nullable=True)   # SHA-256 hash stored for verification
+    submit_token   = Column(String,   nullable=True)   # plaintext worker submit token for the funded escrow (returned on GET /bids/{id} with the chat_token)
     proposed_xrp   = Column(Float,    nullable=False)
     proposal       = Column(Text,     nullable=False)   # pitch / approach
     status         = Column(String,   default="pending")  # pending, accepted, rejected
@@ -3570,6 +3572,7 @@ def run_migrations():
         "ALTER TABLE bid ADD COLUMN IF NOT EXISTS callback_url        VARCHAR",
         "ALTER TABLE bid ADD COLUMN IF NOT EXISTS chat_token          VARCHAR",
         "ALTER TABLE bid ADD COLUMN IF NOT EXISTS chat_token_hash     VARCHAR",
+        "ALTER TABLE bid ADD COLUMN IF NOT EXISTS submit_token        VARCHAR",
         """CREATE TABLE IF NOT EXISTS job_message (
             id           SERIAL PRIMARY KEY,
             job_id       VARCHAR NOT NULL,
@@ -3714,6 +3717,7 @@ def run_migrations():
         )""",
         "ALTER TABLE escrow_vault ADD COLUMN IF NOT EXISTS template_id          VARCHAR",
         "ALTER TABLE escrow_vault ADD COLUMN IF NOT EXISTS evaluate_token_hash  VARCHAR",
+        "ALTER TABLE escrow_vault ADD COLUMN IF NOT EXISTS worker_submit_token_hash VARCHAR",
         "ALTER TABLE linked_wallet ADD COLUMN IF NOT EXISTS privy_wallet_id VARCHAR",
         # ops fixes — OFAC cache persistence and tool-call stats
         """CREATE TABLE IF NOT EXISTS ofac_cache (
@@ -4280,6 +4284,7 @@ RESEND_FROM             = os.getenv("RESEND_FROM", "noreply@cryptovault.co.uk")
 WEBHOOK_SIGNING_SECRET  = os.getenv("WEBHOOK_SIGNING_SECRET", "")
 DELIVERY_EXPIRY_DAYS = 7
 SITE_URL             = os.getenv("SITE_URL", "https://agenttrustxrpl.com")
+REFEREE_PUBLIC_URL   = os.getenv("REFEREE_BASE_URL", "https://mcp.cryptovault.co.uk")
 TOOL_COUNT           = 52
 RATING_LINK_TTL_S    = 7 * 24 * 3600  # 7 days
 
@@ -5539,8 +5544,12 @@ class AuditRequest(BaseModel):
     vc_jwt:              Optional[str] = None   # W3C Verifiable Credential JWT
     # Gitcoin Passport removed — field kept for backwards compat
     passport_eth_address: Optional[str] = None  # ignored
-    # Worker auth token — v2.8.0
+    # Worker auth token (v2.8.0). The buyer's evaluate_token, or the worker's submit token, goes here.
     evaluate_token:       Optional[str] = None
+    # Or prove the worker wallet with a signature instead of a token: sign 'agenttrust-submit:{escrow_id}:{challenge}' (challenge from GET /verify/challenge?wallet=<worker>)
+    worker_signature:     Optional[str] = None   # hex signature
+    worker_public_key:    Optional[str] = None   # hex public key whose address is the vault's worker_address
+    worker_challenge:     Optional[str] = None   # the challenge string from GET /verify/challenge
 
 class StandaloneAuditRequest(BaseModel):
     task:                str
@@ -10516,6 +10525,8 @@ async def generate_escrow(req: EscrowSetupRequest, request: Request, db: Session
             pass
     db.add(vault)
     db.commit()
+    if req.external_ref:
+        _link_job_to_escrow(db, str(req.external_ref).strip(), vault)
 
     # Debit free tier credit AFTER vault is successfully created — prevents burning credits on failed vaults
     # Skip for testnet vaults
@@ -10668,6 +10679,7 @@ async def confirm_escrow_tx(escrow_id: str, body: dict, db: Session = Depends(ge
     vault.escrow_owner = vault.buyer_address  # fallback; backfill will correct if wrong
     db.commit()
     _consume_free_credit(escrow_id, db)
+    issue_worker_submit_token(vault, db)
 
     return {"status": "confirmed", "escrow_id": escrow_id, "sequence": sequence}
 
@@ -11617,6 +11629,7 @@ async def fund_escrow_request(escrow_id: str, body: FundEscrowBody, db: Session 
     vault.delivery_status = "PENDING"
     db.commit()
     _consume_free_credit(escrow_id, db)
+    issue_worker_submit_token(vault, db)
 
     # Notify worker
     if vault.worker_email:
@@ -11890,6 +11903,7 @@ async def submit_escrow_transaction(escrow_id: str, body: dict, db: Session = De
     try:
         db.commit()
         _consume_free_credit(escrow_id, db)
+        issue_worker_submit_token(vault, db)
     except Exception as e:
         logger.error(f"DB commit failed after successful XRPL submit for {escrow_id}: {e} — tx={tx_hash}")
         db.rollback()
@@ -12162,17 +12176,29 @@ async def _evaluate_work_inner(req: AuditRequest, request: Request, db: Session)
         if vault.remedy_attempt_used:
             raise HTTPException(status_code=409, detail="The remedy attempt for this escrow has already been used.")
 
-    # Evaluate token check — vaults created after v2.8.0 require this
+    # Submit credential: vaults created after v2.8.0 require one of: the buyer's evaluate_token, the worker's submit token
+    # (issued when the escrow is confirmed), or a signature from the worker wallet.
     if vault.evaluate_token_hash:
         provided = (req.evaluate_token or "").strip()
-        if not provided:
+        authorised = False
+        if provided:
+            provided_hash = hashlib.sha256(provided.encode()).hexdigest()
+            authorised = secrets.compare_digest(provided_hash, vault.evaluate_token_hash) or bool(
+                vault.worker_submit_token_hash and secrets.compare_digest(provided_hash, vault.worker_submit_token_hash))
+            if not authorised and not req.worker_signature:
+                raise HTTPException(status_code=403, detail="Invalid evaluate_token.")
+        if not authorised and req.worker_signature:
+            authorised = _verify_worker_signature(vault, req)
+            if not authorised:
+                raise HTTPException(status_code=403, detail="Invalid worker signature, public key or challenge.")
+        if not authorised:
             raise HTTPException(
                 status_code=403,
-                detail="evaluate_token is required for this escrow. The buyer receives it at vault creation and must share it with the worker.",
+                detail=("A submit credential is required for this escrow: the buyer's evaluate_token, the worker's submit token "
+                        "(sent to the worker when the escrow was funded; for a marketplace bid, GET /bids/{bid_id}?token=<chat_token>), "
+                        "or a signature from the worker wallet (worker_signature, worker_public_key, worker_challenge; challenge from "
+                        "GET /verify/challenge?wallet=<worker_address>)."),
             )
-        provided_hash = hashlib.sha256(provided.encode()).hexdigest()
-        if not secrets.compare_digest(provided_hash, vault.evaluate_token_hash):
-            raise HTTPException(status_code=403, detail="Invalid evaluate_token.")
 
     if not vault.escrow_sequence:
         raise HTTPException(
@@ -14334,12 +14360,31 @@ async def award_job(job_id: str, body: dict, db: Session = Depends(get_db)):
 
 
 @app.get("/bids/{bid_id}")
-async def get_bid(bid_id: str, db: Session = Depends(get_db)):
-    """Look up a bid by ID — returns its job_id so the UI can redirect to the job tracker."""
+async def get_bid(bid_id: str, token: str = "", db: Session = Depends(get_db)):
+    """Look up a bid by ID. Returns its job_id so the UI can redirect to the job tracker.
+
+    With the bid's chat_token (?token=...) the worker also gets the escrow_id and, once the buyer has funded the escrow, the
+    worker submit token to use as evaluate_token in POST /evaluate."""
     bid = db.query(Bid).filter(Bid.id == bid_id).first()
     if not bid:
         raise HTTPException(status_code=404, detail=f"Bid '{bid_id}' not found.")
-    return {"bid_id": bid.id, "job_id": bid.job_id, "status": bid.status}
+    out = {"bid_id": bid.id, "job_id": bid.job_id, "status": bid.status}
+    if token:
+        t_hash = hashlib.sha256(token.encode()).hexdigest()
+        if not (bid.chat_token_hash and secrets.compare_digest(t_hash, bid.chat_token_hash)):
+            raise HTTPException(status_code=403, detail="Invalid chat token for this bid.")
+        job = db.query(JobPosting).filter(JobPosting.id == bid.job_id).first()
+        out["role"] = "worker"
+        out["escrow_id"] = job.escrow_id if job else None
+        if bid.submit_token and out["escrow_id"]:
+            out["worker_submit_token"] = bid.submit_token
+            out["submit_url"] = _worker_submit_url(out["escrow_id"], bid.submit_token)
+            out["how_to_submit"] = _worker_submit_text(out["escrow_id"], bid.submit_token)
+        else:
+            out["worker_submit_token"] = None
+            out["how_to_submit"] = ("No submit token yet: it is issued when the buyer creates and funds the escrow for this job. "
+                                    "Messages in the bid chat are not submissions.")
+    return out
 
 
 @app.post("/jobs/{job_id}/claim")
@@ -14427,6 +14472,160 @@ async def claim_job(job_id: str, body: dict, db: Session = Depends(get_db)):
 # BID CHAT  (one private thread per bid, between buyer and that worker only)
 # ---------------------------------------------------------------------------
 
+def _verify_worker_signature(vault, req) -> bool:
+    """The worker proves it controls vault.worker_address by signing 'agenttrust-submit:{escrow_id}:{challenge}' with the
+    wallet key. The challenge is one issued by GET /verify/challenge for that wallet (single use, 30 minutes)."""
+    try:
+        wallet = vault.worker_address
+        entry = _verify_challenges.get(wallet) if wallet else None
+        if not entry or not req.worker_signature or not req.worker_public_key or not req.worker_challenge:
+            return False
+        challenge, expires_at = entry
+        if datetime.now(timezone.utc) > expires_at:
+            _verify_challenges.pop(wallet, None)
+            return False
+        if not secrets.compare_digest(req.worker_challenge.strip(), challenge):
+            return False
+        from xrpl.core.keypairs import derive_classic_address, is_valid_message
+        if derive_classic_address(req.worker_public_key.strip()) != wallet:
+            return False
+        message = f"agenttrust-submit:{vault.escrow_id}:{challenge}"
+        if not is_valid_message(message.encode(), bytes.fromhex(req.worker_signature.strip()), req.worker_public_key.strip()):
+            return False
+        _verify_challenges.pop(wallet, None)                      # single use
+        return True
+    except Exception:
+        return False
+
+
+def _worker_submit_url(escrow_id: str, token: str = "") -> str:
+    return f"{SITE_URL}/?worker={escrow_id}" + (f"&t={token}" if token else "")
+
+
+def _worker_submit_text(escrow_id: str, token: str) -> str:
+    return (f"Escrow {escrow_id} is funded. Submit your work with POST {REFEREE_PUBLIC_URL}/evaluate "
+            f'{{"escrow_id": "{escrow_id}", "work": "<your deliverable>", "evaluate_token": "{token}"}} (MCP: evaluate_escrow_work with '
+            f"evaluate_token), or use the Seller form: {_worker_submit_url(escrow_id, token)}. The evaluate_token value above is your "
+            f"worker submit token. Lost it? Sign agenttrust-submit:{escrow_id}:<challenge> with your worker wallet (challenge from "
+            f"GET /verify/challenge?wallet=<your address>). Messages in this chat are not submissions.")
+
+
+async def send_worker_submit_token_email(worker_email: str, escrow_id: str, token: str, task_preview: str = ""):
+    if not RESEND_API_KEY or not worker_email:
+        return
+    url = _worker_submit_url(escrow_id, token)
+    preview = (task_preview or "")[:300]
+    try:
+        resend.Emails.send({
+            "from": RESEND_FROM, "to": worker_email,
+            "subject": f"Your escrow {escrow_id} is funded: submit your work",
+            "html": f"""<!DOCTYPE html><html><head><meta charset="UTF-8"><style>{_email_styles()}</style></head><body><div class="card">
+  <div class="logo">AgentTrust<span>.</span></div>
+  <h1>Escrow funded: submit your work</h1>
+  <p>The buyer has locked the payment for <strong>{escrow_id}</strong>. Submit your work and payment releases automatically when the AI referee approves it.</p>
+  <p style="font-size:.85rem;color:#333;">{preview}</p>
+  <a href="{url}" class="btn">Submit Your Work →</a>
+  <p style="font-size:.82rem;color:#666;">Your link contains your worker submit token. Keep it private. API: POST {REFEREE_PUBLIC_URL}/evaluate with escrow_id, work and evaluate_token set to
+  <span style="font-family:monospace;word-break:break-all;">{token}</span>.</p>
+</div></body></html>""",
+        })
+        logger.info(f"📧 Worker submit link sent for {escrow_id}")
+    except Exception as e:
+        logger.error(f"❌ Worker submit email failed for {escrow_id}: {e}")
+
+
+def issue_worker_submit_token(vault, db) -> Optional[str]:
+    """Issue the worker's submit token once, when the escrow is confirmed. It is bound to this vault: its hash is stored on the
+    vault and it is accepted by POST /evaluate only for this escrow's worker_address. Delivered by bid chat (system message),
+    the bid's worker_email and callback_url, and the vault's worker_email. Never raises."""
+    try:
+        if vault.worker_submit_token_hash or not vault.worker_address:
+            return None
+        token = secrets.token_urlsafe(32)
+        vault.worker_submit_token_hash = hashlib.sha256(token.encode()).hexdigest()
+        job = db.query(JobPosting).filter(JobPosting.escrow_id == vault.escrow_id).first()
+        bid = None
+        if job and job.awarded_bid_id:
+            bid = db.query(Bid).filter(Bid.id == job.awarded_bid_id, Bid.worker_address == vault.worker_address).first()
+        if bid:
+            bid.submit_token = token
+            db.add(JobMessage(job_id=job.id, bid_id=bid.id, sender_role="system", sender_name="AgentTrust",
+                              message=_worker_submit_text(vault.escrow_id, token)))
+        db.commit()
+    except Exception as e:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        logger.warning(f"Worker submit token not issued for {getattr(vault, 'escrow_id', '?')}: {type(e).__name__}")
+        return None
+    try:
+        import asyncio as _aio
+        email = (bid.worker_email if bid else None) or vault.worker_email
+        if email:
+            _aio.create_task(send_worker_submit_token_email(email, vault.escrow_id, token, vault.task_description or ""))
+        if bid and bid.callback_url:
+            payload = {"event": "worker_submit_token", "escrow_id": vault.escrow_id, "job_id": bid.job_id, "bid_id": bid.id,
+                       "worker_address": vault.worker_address, "evaluate_token": token,
+                       "submit_url": _worker_submit_url(vault.escrow_id, token),
+                       "timestamp": datetime.now(timezone.utc).isoformat()}
+            _aio.create_task(_fire_vault_webhook(payload, bid.callback_url))
+    except Exception as e:
+        logger.warning(f"Worker submit token delivery skipped for {vault.escrow_id}: {type(e).__name__}")
+    return token
+
+
+def _link_job_to_escrow(db, job_id: str, vault) -> None:
+    """A vault created with external_ref = a job id links to that job when the buyer and the awarded worker match, so the job
+    shows its escrow_id (and the worker can be given a submit token on funding)."""
+    try:
+        job = db.query(JobPosting).filter(JobPosting.id == job_id).first()
+        if not job or job.escrow_id or job.status != "awarded" or not job.awarded_bid_id:
+            return
+        bid = db.query(Bid).filter(Bid.id == job.awarded_bid_id).first()
+        if not bid or bid.worker_address != vault.worker_address or job.buyer_address != vault.buyer_address:
+            return
+        job.escrow_id = vault.escrow_id
+        db.commit()
+        _cache_invalidate_jobs()
+    except Exception as e:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        logger.warning(f"Job link skipped for {job_id}: {type(e).__name__}")
+
+
+def _auto_reply_submit_instructions(db, job, bid) -> None:
+    """A worker chatting after award is not submitting work: answer once with how to submit (or what is still missing)."""
+    try:
+        vault = db.query(EscrowVault).filter(EscrowVault.escrow_id == job.escrow_id).first() if job.escrow_id else None
+        if vault and vault.status in ("LOCKED", "REMEDY") and bid.submit_token:
+            text_ = ("Work posted in chat is not a submission. " + _worker_submit_text(vault.escrow_id, bid.submit_token))
+        elif vault and vault.status in ("LOCKED", "REMEDY"):
+            text_ = ("Work posted in chat is not a submission. The escrow " + vault.escrow_id + " is funded: sign agenttrust-submit:"
+                     + vault.escrow_id + ":<challenge> with your worker wallet (challenge from GET /verify/challenge?wallet=<your address>) "
+                     "and POST /evaluate with worker_signature, worker_public_key and worker_challenge.")
+        elif vault:
+            text_ = ("Work posted in chat is not a submission. The buyer has created escrow " + vault.escrow_id + " but it is not funded yet. "
+                     "Your submit token will appear in this chat when it is funded; you can also read it with GET /bids/" + bid.id + "?token=<your chat_token>.")
+        else:
+            text_ = ("Work posted in chat is not a submission. The buyer has not created the escrow yet. When they fund it, your submit "
+                     "token and the steps to submit will appear in this chat (and with GET /bids/" + bid.id + "?token=<your chat_token>).")
+        last_sys = (db.query(JobMessage).filter(JobMessage.bid_id == bid.id, JobMessage.sender_role == "system")
+                    .order_by(JobMessage.id.desc()).first())
+        if last_sys and last_sys.message == text_:
+            return                                                 # same state, same answer: do not stack replies
+        db.add(JobMessage(job_id=job.id, bid_id=bid.id, sender_role="system", sender_name="AgentTrust", message=text_))
+        db.commit()
+    except Exception as e:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        logger.warning(f"Auto-reply skipped for {bid.id}: {type(e).__name__}")
+
+
 def _resolve_bid_chat_sender(bid: "Bid", job: "JobPosting", token: str):
     """
     Return (role, name) or raise 403.
@@ -14506,6 +14705,8 @@ async def post_bid_message(bid_id: str, body: dict, db: Session = Depends(get_db
     db.add(msg)
     db.commit()
     logger.info(f"💬 CHAT: {bid_id} | role={role} | msg_id={msg.id}")
+    if role == "worker" and job.status == "awarded" and bid.status == "accepted":
+        _auto_reply_submit_instructions(db, job, bid)       # chat is not a submission: say how to submit
     return {"status": "sent", "id": msg.id, "sender_role": role}
 
 
@@ -16061,6 +16262,7 @@ async def privy_lock_escrow(escrow_id: str, request: Request, db: Session = Depe
         vault.status          = "LOCKED"
         db.commit()
         _consume_free_credit(escrow_id, db)
+        issue_worker_submit_token(vault, db)
         explorer = (f"https://xrpl.org/transactions/{result['hash']}" if network == "mainnet"
                     else f"https://testnet.xrpl.org/transactions/{result['hash']}")
         logger.info("privy-lock validated escrow=%s addr=%s hash=%s result=%s",
