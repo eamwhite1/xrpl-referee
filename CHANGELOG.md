@@ -6,6 +6,17 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.45] - 2026-12-12
+### Added
+- Marketplace winners and web sellers can submit work. `POST /evaluate` required the buyer's `evaluate_token` and the worker never had it (a winning bidder posted their work in the bid chat and was never paid). When an escrow is confirmed (`/escrow/{id}/confirm`, `/escrow/{id}/submit`, the funded and privy paths) a worker submit token is issued once, bound to that vault's `worker_address` (only its hash is stored on the vault). It is delivered as a system message in the bid chat, by the bid's `worker_email` and `callback_url` (event `worker_submit_token`), and by the vault's `worker_email` with the Seller form link `?worker=ID&t=TOKEN`. The winning worker can also read it with `GET /bids/{bid_id}?token=<chat_token>` (public bid lookups are unchanged). `POST /evaluate` and the MCP `evaluate_escrow_work` accept the buyer's `evaluate_token` or the worker submit token in `evaluate_token` (T150, T151)
+- A worker can also submit with no token by signing `agenttrust-submit:{escrow_id}:{challenge}` with the worker wallet (challenge from `GET /verify/challenge?wallet=...`, single use) and sending `worker_signature`, `worker_public_key`, `worker_challenge`; another wallet's key, another escrow or an unissued challenge is refused. The MCP tool gains the same three optional parameters (T152, T155)
+- A vault created with `external_ref` set to a job id links to that job (`job.escrow_id`, shown by `GET /jobs/{id}`) when the job is awarded and the vault's buyer and worker match the job's buyer and the awarded bid; otherwise nothing is linked (T150, T154)
+- A worker's message in the bid chat after award is not a submission: the thread gets one system reply with how to submit, or what is still missing (no escrow yet, not funded yet), with the token once issued; the same state does not stack replies (T153)
+### Changed
+- The `tools/list` pin test (T149) is re-pinned: `evaluate_escrow_work` has three optional parameters and a longer `evaluate_token` description (full list 67,625 to 68,367 characters)
+
+---
+
 ## [7.0.44] - 2026-12-11
 ### Added
 - Read-only MCP resources on both the full server (`/mcp`) and the core profile (`/mcp-core`). Between 5 and 8 Dec 2026 clients called `resources/list` 2,602 times and `resources/templates/list` 2,323 times, and both returned empty lists. There are now five resources and one template, with stable URIs (T149):

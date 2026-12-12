@@ -474,7 +474,16 @@ async def evaluate_escrow_work(
         description="Up to 3 URLs that are fetched and snapshotted at submission time as supporting evidence.",
     )] = None,
     evaluate_token: Annotated[str | None, Field(
-        description="The evaluate_token from create_escrow_vault or hire_and_pay, shared by the buyer. Required for vaults created after v2.8.0.",
+        description="The buyer's evaluate_token (from create_escrow_vault or hire_and_pay) or the worker's submit token (sent to the worker when the escrow is funded; for a bid, GET /bids/{id}?token=<chat_token>). Not needed with worker_signature.",
+    )] = None,
+    worker_signature: Annotated[str | None, Field(
+        description="Alternative to a token: hex signature by the worker wallet of 'agenttrust-submit:{escrow_id}:{challenge}' (challenge from GET /verify/challenge?wallet=<worker_address>).",
+    )] = None,
+    worker_public_key: Annotated[str | None, Field(
+        description="Hex public key of the worker wallet. Required with worker_signature.",
+    )] = None,
+    worker_challenge: Annotated[str | None, Field(
+        description="The challenge string from GET /verify/challenge. Required with worker_signature.",
     )] = None,
     nft_token_id: Annotated[str | None, Field(
         description="For vaults with an NFT gate: the 64-char NFTokenID, checked on the vault's own network.",
@@ -506,6 +515,12 @@ async def evaluate_escrow_work(
         }
         if evaluate_token:
             body["evaluate_token"] = evaluate_token
+        if worker_signature:
+            body["worker_signature"] = worker_signature
+            if worker_public_key:
+                body["worker_public_key"] = worker_public_key
+            if worker_challenge:
+                body["worker_challenge"] = worker_challenge
         if nft_token_id:
             body["nft_token_id"] = nft_token_id
         if nft_wallet:
@@ -3375,7 +3390,7 @@ async def _core_hire_and_pay(
 async def _core_evaluate_escrow_work(
     escrow_id: Annotated[str, Field(description="The escrow ID returned by hire_and_pay.")],
     work: Annotated[str, Field(description="The deliverable, or proof of it (up to 100,000 characters). XRPL transaction hashes in the text are verified on the ledger.")],
-    evaluate_token: Annotated[Optional[str], Field(description="The evaluate_token returned by hire_and_pay. Required for vaults created after v2.8.0.")] = None,
+    evaluate_token: Annotated[Optional[str], Field(description="The buyer's evaluate_token from hire_and_pay, or the worker's submit token.")] = None,
     nft_token_id: Annotated[Optional[str], Field(description="Only for vaults with an NFT proof gate: the NFTokenID to check.")] = None,
     nft_wallet: Annotated[Optional[str], Field(description="Wallet holding that NFT: the worker or the buyer. Defaults to the worker.")] = None,
     evidence_links: Annotated[Optional[list[str]], Field(description="Up to 3 URLs fetched as supporting evidence.")] = None,
