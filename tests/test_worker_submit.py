@@ -10,8 +10,8 @@ import httpx
 import pytest
 import xrpl.core.keypairs as kp
 
+import referee as R                      # referee first: it loads the MCP server (the other order breaks the /mcp-core mount)
 import mcp_server as M
-import referee as R
 from tests.test_unified_pipeline import env, vault, _Ledger, _addr  # noqa: F401  (env is a fixture)
 
 CRIT = [{"id": "c1", "type": "code", "gate": "regex", "pattern": "DONE", "description": "says DONE"}]
