@@ -6,6 +6,20 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.44] - 2026-12-11
+### Added
+- Read-only MCP resources on both the full server (`/mcp`) and the core profile (`/mcp-core`). Between 5 and 8 Dec 2026 clients called `resources/list` 2,602 times and `resources/templates/list` 2,323 times, and both returned empty lists. There are now five resources and one template, with stable URIs (T149):
+  - `agenttrust://quickstart/testnet` (text/markdown): how to try the full escrow flow free on XRPL Testnet, taken from llms.txt
+  - `agenttrust://fees` (application/json): the live fee schedule, the same JSON as `GET /fees`
+  - `agenttrust://llms.txt` (text/markdown): the llms.txt guide served at `GET /llms.txt`, without the line that mentions MPP
+  - `agenttrust://verification` (text/markdown): how a submission is checked (proof gates on the XRP Ledger, code gates, the AI referee for off-chain output, challenge windows), taken from llms.txt
+  - `agenttrust://receipts/verification` (text/markdown): what a signed escrow receipt proves and how to verify it, from docs/signed-receipts.md without the operator settings
+  - template `agenttrust://receipts/{escrow_id}` (application/json): the signed receipt for one escrow, the same as `GET /escrow/{escrow_id}/receipt`; "Resource not found" when the escrow has no receipt yet
+- The text is read from the repo files or produced by the same code as the REST endpoints, so there is no second copy to drift. Em dashes in the source text are shown as spaced hyphens. Reading a resource never writes, signs or moves anything
+- Not changed: `tools/list` on both endpoints (byte-identical to 7.0.43), and the `resources` capability, which both endpoints already advertised
+
+---
+
 ## [7.0.43] - 2026-12-10
 ### Changed
 - `tools/list` is smaller: 97,508 characters before, 67,625 after (`json.dumps` of the tools as served), about 31% less. Tool names, parameter names, types, required lists, defaults, enums and annotations are unchanged (compared against the live 7.0.42 list: no difference). Per-parameter `title`s are no longer sent, the generic `outputSchema` (`{"type":"object","additionalProperties":true}`) is no longer sent on any tool (`output_schema=None`; tool results still carry `structuredContent`), and the long tool and parameter descriptions are shorter, keeping every rule needed to call a tool correctly. Background that used to sit in `evaluate_escrow_work` (response shapes, statuses, attempt rules) moved to `explain_agenttrust_trust_model` as `evaluate_escrow_work_reference` (T148)
