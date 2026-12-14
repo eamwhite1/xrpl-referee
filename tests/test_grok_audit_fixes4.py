@@ -81,11 +81,7 @@ def test_llms_txt_no_post_job_testnet():
 # 5. server-card / agent-card testnet note includes monetary value disclaimer
 # ---------------------------------------------------------------------------
 
-def test_server_card_testnet_disclaimer():
-    import referee as ref
-    src = inspect.getsource(ref.serve_mcp_server_card)
-    assert "no monetary value" in src or "Test XRP has no monetary value" in src, \
-        "server-card testnet note must mention monetary value"
+# The server card is now static v1 metadata with no testnet note (see tests/test_server_card_ai_catalog.py).
 
 
 def test_agent_card_testnet_disclaimer():

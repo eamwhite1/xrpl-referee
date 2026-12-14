@@ -1,11 +1,12 @@
-name: Publish to MCP Registry
+name: Publish to MCP Registry (disabled)
+
+# This workflow used to publish io.github.eamwhite1/xrpl-referee to the MCP Registry
+# on every change to server.json. It is disabled: the registry entry we keep current is
+# com.agenttrustxrpl/agenttrust-xrpl-escrow, which needs DNS-based auth for agenttrustxrpl.com
+# (a private key we do not store as a CI secret). That entry is published manually with
+# mcp-publisher. Run this workflow by hand only if you really want the GitHub-named entry.
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - server.json
   workflow_dispatch:
 
 permissions:
@@ -14,6 +15,7 @@ permissions:
 
 jobs:
   publish:
+    if: ${{ false }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

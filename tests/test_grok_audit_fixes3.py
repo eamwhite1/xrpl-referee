@@ -102,12 +102,6 @@ def test_mcp_instructions_mention_testnet():
     assert "create_testnet_wallet" in src
 
 
-def test_server_card_has_testnet():
-    import referee as ref
-    src = inspect.getsource(ref.serve_mcp_server_card)
-    assert "testnet" in src
-
-
 def test_agent_card_has_testnet():
     import referee as ref
     src = inspect.getsource(ref._build_agent_card)

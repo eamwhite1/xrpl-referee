@@ -6,6 +6,15 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [Unreleased]
+### Changed
+- `/.well-known/mcp/server-card.json` and `/.well-known/mcp.json` now return a short v1 MCP Server Card (name com.agenttrustxrpl/agenttrust-xrpl-escrow, remotes /mcp and /mcp-core, version from APP_VERSION). The old long description and tool list are gone from these two routes.
+### Added
+- `GET /.well-known/ai-catalog.json`: AI Catalog (specVersion 0.9) with the server card inlined.
+- The MCP Registry publish workflow is disabled (manual run only); the com.agenttrustxrpl entry is published by hand.
+
+---
+
 ## [7.0.45] - 2026-12-12
 ### Added
 - Marketplace winners and web sellers can submit work. `POST /evaluate` required the buyer's `evaluate_token` and the worker never had it (a winning bidder posted their work in the bid chat and was never paid). When an escrow is confirmed (`/escrow/{id}/confirm`, `/escrow/{id}/submit`, the funded and privy paths) a worker submit token is issued once, bound to that vault's `worker_address` (only its hash is stored on the vault). It is delivered as a system message in the bid chat, by the bid's `worker_email` and `callback_url` (event `worker_submit_token`), and by the vault's `worker_email` with the Seller form link `?worker=ID&t=TOKEN`. The winning worker can also read it with `GET /bids/{bid_id}?token=<chat_token>` (public bid lookups are unchanged). `POST /evaluate` and the MCP `evaluate_escrow_work` accept the buyer's `evaluate_token` or the worker submit token in `evaluate_token` (T150, T151)

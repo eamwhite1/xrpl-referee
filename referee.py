@@ -1795,51 +1795,56 @@ async def _prime_server_card_cache():
         logger.warning(f"Server-card cache prime failed: {_e}")
 
 
+_SERVER_CARD_SCHEMA = "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json"
+_SERVER_CARD_NAME = "com.agenttrustxrpl/agenttrust-xrpl-escrow"
+_WELL_KNOWN_CORS = {"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=300"}
+
+
+def _build_server_card() -> dict:
+    """MCP Server Card (v1 shape, same fields as the registry entry). Version follows APP_VERSION."""
+    return {
+        "$schema": _SERVER_CARD_SCHEMA,
+        "name": _SERVER_CARD_NAME,
+        "title": "AgentTrust: XRPL escrow and proof gates for AI agent jobs",
+        "description": "XRPL escrow for AI agent jobs: ledger proof gates, code gates, AI check for off-chain work.",
+        "repository": {
+            "url": "https://github.com/eamwhite1/xrpl-referee",
+            "source": "github",
+        },
+        "version": APP_VERSION,
+        "websiteUrl": "https://agenttrustxrpl.com",
+        "remotes": [
+            {"type": "streamable-http", "url": "https://mcp.cryptovault.co.uk/mcp"},
+            {"type": "streamable-http", "url": "https://mcp.cryptovault.co.uk/mcp-core"},
+        ],
+    }
+
+
+def _build_ai_catalog() -> dict:
+    """AI Catalog (specVersion 0.9) with the server card inlined."""
+    return {
+        "specVersion": "0.9",
+        "entries": [
+            {
+                "identifier": _SERVER_CARD_NAME,
+                "type": "application/mcp-server-card+json",
+                "version": APP_VERSION,
+                "data": _build_server_card(),
+            }
+        ],
+    }
+
+
 @app.get("/.well-known/mcp/server-card.json")
 async def serve_mcp_server_card():
-    """Smithery server card — lets Smithery skip scanning and use this metadata directly."""
-    global _server_card_tools_cache
-    # Build tool list dynamically from FastMCP registry; cache once we get a non-empty result
-    _tools_list = _server_card_tools_cache
-    if not _tools_list:
-        try:
-            from mcp_server import mcp as _mcp_ref
-            _tools_list = await _get_mcp_tools(_mcp_ref)
-            if _tools_list:
-                _server_card_tools_cache = _tools_list
-        except Exception:
-            pass
-    return {
-        "name":        "AgentTrust Referee",
-        "version":     APP_VERSION,
-        "description": (
-            "Trust-minimized AI task verification with automatic XRP payment release. "
-            "Post a task spec and work submission — get PASS/FAIL from an AI referee. "
-            "Escrowed XRP releases automatically to the worker on approval. "
-            "Browse live XRP bounties on the AgentTrust marketplace. Built for autonomous agents. "
-            "Supports four trust layers: NFT from trusted issuer, XRPL domain verification, "
-            "W3C Verifiable Credential, and XRPL wallet trust score — buyers can require any combination. "
-            "NFT Delivery-vs-Payment (DvP) mode: XLS-56 Batch Transactions (Batch DvP is live on XRPL mainnet; testnet is free for a rehearsal) — "
-            "NFT transfer and payment release atomically in a single ledger close via get_batch_dvp_payload(). "
-            "XLS-75 delegation: buyers can grant a hot agent key permission to sign EscrowCreate "
-            "on their behalf via hire_and_pay(delegate_address=...) without sharing their seed. "
-            "Implements the x402 payment protocol: call any paid endpoint without payment to receive "
-            "a 402 with an X-Payment-Required header describing exactly how to pay in XRP."
-        ),
-        "url":         "https://mcp.cryptovault.co.uk/mcp",
-        "homepage":    "https://agenttrustxrpl.com",
-        "contact":     "hello@cryptovault.co.uk",
-        "license":     "MIT",
-        "transport":   ["http"],
-        "auth":        {"type": "none"},
-        "tools":       _tools_list or [{"name": "(loading)", "description": "Tool list loading from MCP registry."}],
-        "tool_count":  len(_tools_list),
-        "tags": ["xrpl", "payments", "escrow", "ai-agent", "verification", "bounty", "autonomous", "web3", "nft", "trust", "identity"],
-        "testnet": {
-            "supported": True,
-            "note": "Pass network='testnet' to hire_and_pay or create_escrow_vault. Vault IDs start TN-. Explorer: testnet.xrpl.org. No fees on testnet. Test XRP has no monetary value. AI audits capped at 5 per buyer per day on testnet.",
-        },
-    }
+    """MCP Server Card (v1). Static metadata only; no tool list."""
+    return JSONResponse(_build_server_card(), headers=_WELL_KNOWN_CORS)
+
+
+@app.get("/.well-known/ai-catalog.json")
+async def serve_ai_catalog():
+    """AI Catalog with the AgentTrust server card inlined."""
+    return JSONResponse(_build_ai_catalog(), headers=_WELL_KNOWN_CORS)
 
 
 CORE_TOOLS = sorted([
