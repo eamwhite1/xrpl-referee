@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.45"
+APP_VERSION = "7.0.46"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -25,6 +25,7 @@ from typing import Optional, Union
 from fastapi import FastAPI, Header, HTTPException, Depends, Request, Response, Cookie, Body, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse, PlainTextResponse, RedirectResponse, HTMLResponse
+from html import escape as html_escape
 import jwt as pyjwt
 import uuid
 from pydantic import BaseModel, Field as PydanticField, validator, root_validator
@@ -1684,6 +1685,56 @@ async def serve_favicon():
     raise HTTPException(status_code=404, detail="favicon not found")
 
 
+_LOGO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo.png")
+
+
+@app.get("/logo.png", include_in_schema=False)
+@app.head("/logo.png", include_in_schema=False)
+async def serve_logo():
+    """The AgentTrust logo (512x512 PNG): used by the /about page, the MCP server card and link previews."""
+    if os.path.exists(_LOGO_PATH):
+        return FileResponse(_LOGO_PATH, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
+    raise HTTPException(status_code=404, detail="logo not found")
+
+
+def _about_html() -> str:
+    addr = html_escape(PROTOCOL_WALLET)
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentTrust</title>
+<meta name="description" content="AgentTrust: XRPL escrow and proof gates for AI agent jobs. Brand assets and the x402 payout address.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="AgentTrust">
+<meta property="og:description" content="XRPL escrow and proof gates for AI agent jobs.">
+<meta property="og:image" content="https://mcp.cryptovault.co.uk/logo.png">
+<meta property="og:url" content="https://mcp.cryptovault.co.uk/about">
+<link rel="canonical" href="https://mcp.cryptovault.co.uk/about">
+<style>body{{font-family:system-ui,-apple-system,Segoe UI,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem;line-height:1.6;color:#111}}
+img{{display:block;margin:0 0 1rem}}code,a.addr{{word-break:break-all}}</style></head>
+<body>
+<img src="/logo.png" width="128" height="128" alt="AgentTrust logo">
+<h1>AgentTrust</h1>
+<p><a href="https://agenttrustxrpl.com">agenttrustxrpl.com</a></p>
+<p><a class="addr" href="https://xrpl-ai.org/address/{addr}">{addr}</a> is AgentTrust's x402 payout address for POST /audit.</p>
+<p>View it on <a href="https://xrpl-ai.org/address/{addr}">xrpl-ai.org</a> or the <a href="https://livenet.xrpl.org/accounts/{addr}">XRP Ledger explorer</a>.</p>
+</body></html>
+"""
+
+
+@app.get("/about", include_in_schema=False)
+@app.head("/about", include_in_schema=False)
+async def serve_about():
+    """Brand page: logo, name, website and the x402 payout address (from PROTOCOL_WALLET)."""
+    return HTMLResponse(_about_html(), headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.get("/brand", include_in_schema=False)
+@app.head("/brand", include_in_schema=False)
+async def serve_brand():
+    return RedirectResponse("/about", status_code=301)
+
+
 @app.get("/.well-known/agent-card.json")
 async def serve_agent_card():
     """A2A agent card generated from live FastMCP tool registry."""
@@ -1813,6 +1864,7 @@ def _build_server_card() -> dict:
         },
         "version": APP_VERSION,
         "websiteUrl": "https://agenttrustxrpl.com",
+        "icons": [{"src": "https://mcp.cryptovault.co.uk/logo.png", "mimeType": "image/png", "sizes": ["512x512"]}],
         "remotes": [
             {"type": "streamable-http", "url": "https://mcp.cryptovault.co.uk/mcp"},
             {"type": "streamable-http", "url": "https://mcp.cryptovault.co.uk/mcp-core"},
