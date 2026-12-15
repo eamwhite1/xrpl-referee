@@ -627,7 +627,7 @@ async def prepare_challenge_escrow(
     )],
 ) -> dict:
     """
-    Never signs, holds keys or moves funds: returns an unsigned XRPL transaction for the caller's own wallet to sign.
+    This tool doesn't sign or move funds; the agent signs with its own wallet.
 
     Step 1 of the challenge flow: a fee quote and an unsigned EscrowCreate. The fee (about $1.00 in XRP) is escrowed to the worker address: released on PASS_UPHELD, refundable via EscrowCancel on PASS_OVERTURNED or REVIEW_INCONCLUSIVE.
 
@@ -1944,7 +1944,7 @@ async def prepare_escrow(
     )] = "mainnet",
 ) -> dict:
     """
-    Never signs, holds keys or moves funds: returns an unsigned XRPL transaction for the caller's own wallet to sign.
+    This tool doesn't sign or move funds; the agent signs with its own wallet.
 
     Build a ready-to-sign XRPL EscrowCreate (no XRPL library needed), pre-filled with the current ledger sequence, fee and condition. Free to try: pass network='testnet'.
 
@@ -2062,7 +2062,7 @@ async def hire_and_pay(
     )] = "mainnet",
 ) -> dict:
     """
-    Never signs, holds keys or moves funds: returns an unsigned XRPL transaction for the caller's own wallet to sign.
+    This tool doesn't sign or move funds; the agent signs with its own wallet.
 
     One-call shortcut that registers an escrow vault AND returns the ready-to-sign transaction (create_escrow_vault + prepare_escrow). Sign it, then confirm with submit_escrow_transaction. Free to try: pass network='testnet'.
 
@@ -3339,7 +3339,7 @@ _CORE_DESCRIPTIONS = {
     "get_fees": "Live fee schedule (audit fee, premium consensus fee, limits). Call before any paid action; amounts follow the XRP price.",
     "get_wallet_setup_guide": "How to generate and store an XRPL wallet safely. The seed stays on your machine.",
     "assess_counterparty_and_job": "Pre-flight check before locking funds: trust score, sanctions screening and job risk for the worker and amount. Returns proceed=true or false; stop if false.",
-    "hire_and_pay": "Never signs, holds keys or moves funds: returns an unsigned XRPL transaction for the caller's own wallet to sign. Lock XRP in XRPL escrow for a worker. Use network='testnet' to try it free. Sign the returned transaction, then call submit_escrow_transaction. Advanced options (NFT, domain and credential proof gates, callbacks, challenge windows) are on the full server at /mcp.",
+    "hire_and_pay": "This tool doesn't sign or move funds; the agent signs with its own wallet. Lock XRP in XRPL escrow for a worker. Use network='testnet' to try it free. Sign the returned transaction, then call submit_escrow_transaction. Advanced options (NFT, domain and credential proof gates, callbacks, challenge windows) are on the full server at /mcp.",
     "submit_escrow_transaction": "Relays a transaction the caller already signed locally. This call receives only the signed blob, never a private key. Submit your signed EscrowCreate (tx_blob) so the escrow becomes active.",
     "evaluate_escrow_work": "Submit the work for an escrow. Code checks run first, then the AI referee if the vault uses one. PASS releases the payment automatically; FAIL returns the reasons and uses one of the worker's attempts (3 by default). Needs the evaluate_token returned by hire_and_pay.",
     "get_escrow_info": "Look up an escrow's status, release transaction and verdict by escrow_id.",

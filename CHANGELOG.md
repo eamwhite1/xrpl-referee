@@ -15,6 +15,16 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.46] - 2026-12-15
+### Added
+- `GET` and `HEAD /logo.png`: the repo-root `logo.png` as `image/png` with `Cache-Control: public, max-age=86400` (not in the schema; a 404 if the file is absent) (T156)
+- `GET` and `HEAD /about`: a small brand page with the 128px logo, the name, a link to agenttrustxrpl.com, `og:image` pointing at `/logo.png`, and the sentence that the address is AgentTrust's x402 payout address for `POST /audit`, linked to xrpl-ai.org and the XRP Ledger explorer. The address comes from `PROTOCOL_WALLET` (HTML-escaped), not a second copy. `/brand` redirects to `/about` (301) (T157)
+- The MCP server card gets `icons` (the 512x512 logo); the AI catalog reuses the card, so it carries them too (T158)
+### Fixed
+- Wording that overclaimed: `hire_and_pay`, `prepare_escrow` and `prepare_challenge_escrow` (and the `/mcp-core` `hire_and_pay`) said "Never signs, holds keys or moves funds", but `create_testnet_wallet` and `create_agent_wallet` generate keys on the server. They now say "This tool doesn't sign or move funds; the agent signs with its own wallet." The README line "AgentTrust never holds keys" now says AgentTrust does not sign mainnet escrows or move the buyer's funds. No behaviour changed; the `tools/list` pin test is re-pinned for the reworded sentence (T159)
+
+---
+
 ## [7.0.45] - 2026-12-12
 ### Added
 - Marketplace winners and web sellers can submit work. `POST /evaluate` required the buyer's `evaluate_token` and the worker never had it (a winning bidder posted their work in the bid chat and was never paid). When an escrow is confirmed (`/escrow/{id}/confirm`, `/escrow/{id}/submit`, the funded and privy paths) a worker submit token is issued once, bound to that vault's `worker_address` (only its hash is stored on the vault). It is delivered as a system message in the bid chat, by the bid's `worker_email` and `callback_url` (event `worker_submit_token`), and by the vault's `worker_email` with the Seller form link `?worker=ID&t=TOKEN`. The winning worker can also read it with `GET /bids/{bid_id}?token=<chat_token>` (public bid lookups are unchanged). `POST /evaluate` and the MCP `evaluate_escrow_work` accept the buyer's `evaluate_token` or the worker submit token in `evaluate_token` (T150, T151)

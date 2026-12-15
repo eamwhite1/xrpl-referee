@@ -3,7 +3,7 @@ import asyncio
 
 import mcp_server as M
 
-UNSIGNED = "Never signs, holds keys or moves funds: returns an unsigned XRPL transaction for the caller's own wallet to sign."
+UNSIGNED = "This tool doesn't sign or move funds; the agent signs with its own wallet."
 RELAY = "Relays a transaction the caller already signed locally. This call receives only the signed blob, never a private key."
 
 
