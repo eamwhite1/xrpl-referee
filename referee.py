@@ -4389,6 +4389,15 @@ def issue_vault_receipt(vault, verdict: str, verdict_hash=None, gates=None) -> O
     return vault.receipt_jws
 
 
+def _x402_extra(vault) -> dict:
+    """{"x402_receipt": ...} for a released PASS receipt, else {} (the field is left out). Additive to `receipt`; never raises."""
+    try:
+        f = _receipts.x402_field(vault.receipt_jws) if _receipts is not None and vault.receipt_jws else None
+        return {"x402_receipt": f} if f else {}
+    except Exception:
+        return {}
+
+
 def refresh_vault_receipt(vault) -> None:
     """Re-sign an existing receipt when the release or cancel hash appears or a challenge changes the outcome, keeping the
     original iat. Reuses the stored verdict, verdict_hash and gates from the receipt itself."""
@@ -12147,7 +12156,7 @@ async def get_escrow_info(escrow_id: str, db: Session = Depends(get_db)):
         "prompt_version":          vault.prompt_version,
         "verdict_hash":            vault.verdict_hash,
         "evaluation_verdicts":     vault.evaluation_verdicts,
-        "receipt":                 vault.receipt_jws,
+        "receipt":                 vault.receipt_jws, **_x402_extra(vault),
         # Webhook / metadata (callback_url never returned — it may contain tokens)
         "callback_configured":     bool(vault.callback_url),
         "metadata":                _safe_json_loads(vault.metadata_json),
@@ -12588,7 +12597,7 @@ async def _evaluate_work_inner(req: AuditRequest, request: Request, db: Session)
             "escrow_id": req.escrow_id,
             "status": "rejected",
             "verdict": "FAIL",
-            "receipt": vault.receipt_jws,
+            "receipt": vault.receipt_jws, **_x402_extra(vault),
             "verdict_detail": verdict_dict,
             "score": 0,
             "checks_run": checks_run,
@@ -12876,7 +12885,7 @@ async def _evaluate_work_inner(req: AuditRequest, request: Request, db: Session)
                 "escrow_id":            req.escrow_id,
                 "status":               "pass_awaiting_nft",
                 "verdict":              "PASS",
-                "receipt": vault.receipt_jws,
+                "receipt": vault.receipt_jws, **_x402_extra(vault),
                 "verdict_detail":       verdict_dict,
                 "checks_run":         checks_run,
                 "ai":                 _ai_info,
@@ -12942,7 +12951,7 @@ async def _evaluate_work_inner(req: AuditRequest, request: Request, db: Session)
                 "escrow_id":          req.escrow_id,
                 "status":             "approved",
                 "verdict":            "PASS",
-                "receipt": vault.receipt_jws,
+                "receipt": vault.receipt_jws, **_x402_extra(vault),
                 "verdict_detail":     verdict_dict,
                 "checks_run":         checks_run,
                 "ai":                 _ai_info,
@@ -12991,7 +13000,7 @@ async def _evaluate_work_inner(req: AuditRequest, request: Request, db: Session)
                 "escrow_id":            req.escrow_id,
                 "status":               "pass_challenge_window",
                 "verdict":              "PASS",
-                "receipt": vault.receipt_jws,
+                "receipt": vault.receipt_jws, **_x402_extra(vault),
                 "verdict_detail":       verdict_dict,
                 "checks_run":         checks_run,
                 "ai":                 _ai_info,
@@ -13139,7 +13148,7 @@ async def _evaluate_work_inner(req: AuditRequest, request: Request, db: Session)
         "score":                verdict_dict.get("score"),
         "summary":              verdict_dict.get("details"),
         "criteria_results":     _resp_criteria,
-        "receipt": vault.receipt_jws,
+        "receipt": vault.receipt_jws, **_x402_extra(vault),
         "verdict_detail":       verdict_dict,
         "checks_run":           checks_run,
         "ai":                   _ai_info,
@@ -13612,7 +13621,8 @@ async def get_batch_dvp_payload(escrow_id: str, db: Session = Depends(get_db)):
 
 
 class ReceiptVerifyRequest(BaseModel):
-    receipt: str = PydanticField(..., max_length=16384, description="An AgentTrust escrow receipt: a compact JWS (header.payload.signature).")
+    receipt: Optional[str] = PydanticField(None, max_length=16384, description="An AgentTrust escrow receipt: a compact JWS (header.payload.signature).")
+    x402_receipt: Optional[dict] = PydanticField(None, description='Instead of receipt: an x402 offer-receipt envelope {"format": "jws", "signature": JWS}.')
 
 
 @app.post("/receipts/verify")
@@ -13624,6 +13634,21 @@ async def verify_receipt(req: ReceiptVerifyRequest, db: Session = Depends(get_db
     as drift; it does not make the receipt invalid."""
     if _receipts is None:
         return {"verified": False, "error": "unavailable", "message": "Receipts are not available on this server."}
+    if req.receipt is None and req.x402_receipt is not None:
+        try:
+            payload = _receipts.verify_x402(req.x402_receipt)
+        except _receipts.ReceiptError as e:
+            return {"verified": False, "format": "x402-offer-receipt-jws", "error": e.code, "message": e.message}
+        out = {"verified": True, "format": "x402-offer-receipt-jws", "payload": payload,
+               "kid": _receipts.jwt.get_unverified_header(req.x402_receipt["signature"]).get("kid")}
+        rid = str(payload.get("resourceUrl", "")).rsplit("/escrow/", 1)[-1]
+        vault = db.query(EscrowVault).filter(EscrowVault.escrow_id == rid).first() if "/escrow/" in str(payload.get("resourceUrl", "")) else None
+        live = (vault.release_tx_hash or vault.auto_finish_hash) if vault is not None else None
+        out["matches"] = {"found": vault is not None, "transaction": {"receipt": payload.get("transaction"), "live": live,
+                          "match": (payload.get("transaction") == live) if live else None}}
+        return out
+    if req.receipt is None:
+        return {"verified": False, "error": "malformed", "message": "Send receipt (compact JWS) or x402_receipt (envelope)."}
     try:
         claims = _receipts.verify(req.receipt, expected_iss=_receipts.issuer())
     except _receipts.ReceiptError as e:
@@ -13657,7 +13682,7 @@ async def get_escrow_receipt(escrow_id: str, db: Session = Depends(get_db)):
     vault = db.query(EscrowVault).filter(EscrowVault.escrow_id == escrow_id).first()
     if not vault or not vault.receipt_jws:
         raise HTTPException(status_code=404, detail="No receipt for this escrow.")
-    return {"receipt": vault.receipt_jws, "jwks_url": _receipts.JWKS_URL if _receipts else "https://mcp.cryptovault.co.uk/.well-known/jwks.json"}
+    return {"receipt": vault.receipt_jws, **_x402_extra(vault), "jwks_url": _receipts.JWKS_URL if _receipts else "https://mcp.cryptovault.co.uk/.well-known/jwks.json"}
 
 
 @app.get("/escrow/{escrow_id}/nft-status")
