@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.46"
+APP_VERSION = "7.0.47"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -5930,6 +5930,22 @@ def _calc_finish_fee(fulfillment_hex: str) -> str:
     return str(base_fee + 100)  # small buffer
 
 
+async def _warn_if_condition_shared(client, owner: str, condition: str, worker_addr: str, escrow_id: str) -> None:
+    """Best effort, log only: if the owner has more than one live escrow with this Condition and Destination, say so. Never blocks the
+    release and never raises (every vault gets a fresh random preimage, so this should not happen)."""
+    try:
+        from xrpl.models.requests.account_objects import AccountObjectType
+        res = await asyncio.wait_for(client.request(AccountObjects(account=owner, type=AccountObjectType.ESCROW)), timeout=5)
+        objs = (res.result or {}).get("account_objects") or []
+        same = [o for o in objs if str(o.get("Condition", "")).upper() == (condition or "").upper()
+                and (not worker_addr or o.get("Destination") == worker_addr)]
+        if len(same) > 1:
+            logger.warning(f"⚠️ AUTO-FINISH: {len(same)} live escrows of {owner} share the Condition of {escrow_id}; "
+                           "the finish proceeds with the recorded sequence")
+    except Exception as e:
+        logger.debug(f"duplicate-condition check skipped for {escrow_id}: {type(e).__name__}")
+
+
 async def auto_finish_escrow(
     escrow_id:   str,
     sequence:    int,
@@ -5995,6 +6011,7 @@ async def auto_finish_escrow(
             fee            = finish_fee,
             memos          = _verdict_memos,
         )
+        await _warn_if_condition_shared(client, owner, condition, worker_addr, escrow_id)
         async with _get_submit_lock(_af_network):
             result   = await async_submit_and_wait(finish_tx, client, _af_wallet)
         tx_hash  = result.result.get("hash", "unknown")
@@ -10686,6 +10703,34 @@ async def generate_escrow(req: EscrowSetupRequest, request: Request, db: Session
     return response_body
 
 
+def _escrow_create_mismatch(tx: dict, vault, check_account: bool = True) -> Optional[str]:
+    """Why this transaction is not this vault's EscrowCreate, or None when it is. The Condition (hex, any case) and the Destination
+    must be the vault's own. The Account must be the buyer: with XLS-75 delegation the buyer is still the Account and the
+    delegate sits in the Delegate field, so no exception is needed."""
+    tx_type = tx.get("TransactionType", "")
+    if tx_type != "EscrowCreate":
+        return f"Transaction is a {tx_type}, not an EscrowCreate."
+    if check_account:
+        tx_account = tx.get("Account", "")
+        if vault.buyer_address and tx_account != vault.buyer_address:
+            return (f"Transaction Account ({tx_account}) does not match the vault buyer address ({vault.buyer_address}). "
+                    "With XLS-75 delegation, auto-finish targets Owner = buyer_address; mismatches cause silent failures.")
+    if vault.condition and str(tx.get("Condition", "")).upper() != vault.condition.upper():
+        return "Transaction condition does not match this vault."
+    if vault.worker_address and tx.get("Destination", "") != vault.worker_address:
+        return "Transaction destination does not match the worker address."
+    return None
+
+
+def _same_tx_hash(a: Optional[str], b: Optional[str]) -> bool:
+    return bool(a and b and a.strip().upper() == b.strip().upper())
+
+
+def _already_locked_with_other_tx(vault, tx_hash: str) -> bool:
+    """True when the vault already recorded a different lock transaction: a lock is recorded once and never replaced."""
+    return bool(vault.escrow_tx_hash) and not _same_tx_hash(vault.escrow_tx_hash, tx_hash)
+
+
 @app.post("/escrow/{escrow_id}/confirm")
 async def confirm_escrow_tx(escrow_id: str, body: dict, db: Session = Depends(get_db)):
     vault = db.query(EscrowVault).filter(EscrowVault.escrow_id == escrow_id).first()
@@ -10695,6 +10740,10 @@ async def confirm_escrow_tx(escrow_id: str, body: dict, db: Session = Depends(ge
     tx_hash = body.get("tx_hash", "").strip().upper()
     if not tx_hash:
         raise HTTPException(status_code=400, detail="tx_hash is required.")
+    if vault.escrow_tx_hash:
+        if _already_locked_with_other_tx(vault, tx_hash):
+            raise HTTPException(status_code=409, detail="This escrow is already locked by a different transaction; the recorded lock is not replaced.")
+        return {"status": "confirmed", "escrow_id": escrow_id, "sequence": vault.escrow_sequence, "already_confirmed": True}
 
     sequence = None
     try:
@@ -10710,18 +10759,10 @@ async def confirm_escrow_tx(escrow_id: str, body: dict, db: Session = Depends(ge
         if engine_result != "tesSUCCESS":
             raise HTTPException(status_code=400, detail=f"Transaction did not succeed on-chain (result: {engine_result}).")
         tx_data   = tx_res.result.get("tx_json") or tx_res.result.get("tx") or tx_res.result
-        tx_type   = tx_data.get("TransactionType", "")
-        if tx_type != "EscrowCreate":
-            raise HTTPException(status_code=400, detail=f"Transaction is a {tx_type}, not an EscrowCreate.")
         tx_account = tx_data.get("Account", "")
-        if vault.buyer_address and tx_account and tx_account != vault.buyer_address:
-            raise HTTPException(status_code=400, detail=f"Transaction Account ({tx_account}) does not match the vault buyer address ({vault.buyer_address}). With XLS-75 delegation, auto-finish targets Owner = buyer_address; mismatches cause silent failures.")
-        on_chain_condition = tx_data.get("Condition", "")
-        if on_chain_condition and vault.condition and on_chain_condition.upper() != vault.condition.upper():
-            raise HTTPException(status_code=400, detail="Transaction condition does not match this vault.")
-        destination = tx_data.get("Destination", "")
-        if destination and vault.worker_address and destination != vault.worker_address:
-            raise HTTPException(status_code=400, detail="Transaction destination does not match the worker address.")
+        _why = _escrow_create_mismatch(tx_data, vault)
+        if _why:
+            raise HTTPException(status_code=400, detail=_why)
         sequence = tx_data.get("Sequence")
         logger.info(f"✅ EscrowCreate confirmed: hash={tx_hash[:16]}... seq={sequence} account={tx_account}")
     except HTTPException:
@@ -11680,9 +11721,17 @@ async def fund_escrow_request(escrow_id: str, body: FundEscrowBody, db: Session 
         raise HTTPException(status_code=400, detail="Transaction is not an EscrowCreate.")
     if tx_json.get("Account") != body.wallet_address:
         raise HTTPException(status_code=403, detail="EscrowCreate Account does not match wallet_address.")
+    _why = _escrow_create_mismatch(tx_json, vault, check_account=False)       # this vault's Condition and Destination, not just any EscrowCreate
+    if _why:
+        raise HTTPException(status_code=400, detail=_why)
+    _fund_meta = tx_data.get("meta") or tx_data.get("metaData")
+    if isinstance(_fund_meta, dict) and _fund_meta.get("TransactionResult") not in (None, "tesSUCCESS"):
+        raise HTTPException(status_code=400, detail=f"Transaction did not succeed on-chain (result: {_fund_meta.get('TransactionResult')}).")
 
     vault.status       = "LOCKED"
     vault.escrow_tx_hash = body.tx_hash
+    vault.escrow_sequence = tx_json.get("Sequence") or vault.escrow_sequence
+    vault.escrow_owner = vault.escrow_owner or vault.buyer_address
     vault.delivery_status = "PENDING"
     db.commit()
     _consume_free_credit(escrow_id, db)
@@ -11902,6 +11951,21 @@ async def submit_escrow_transaction(escrow_id: str, body: dict, db: Session = De
     if not tx_blob:
         raise HTTPException(status_code=400, detail="tx_blob is required.")
 
+    # Decode the signed blob first: only this vault's EscrowCreate may be submitted and recorded as its lock.
+    try:
+        decoded_tx = xrpl_decode_tx_blob(tx_blob)
+        blob_hash = _mpp.tx_hash_of_blob(tx_blob)
+    except Exception:
+        raise HTTPException(status_code=400, detail="tx_blob is not a valid hex-encoded signed transaction.")
+    _why = _escrow_create_mismatch(decoded_tx, vault)
+    if _why:
+        raise HTTPException(status_code=400, detail=_why)
+    if vault.escrow_tx_hash:
+        if _already_locked_with_other_tx(vault, blob_hash):
+            raise HTTPException(status_code=409, detail="This escrow is already locked by a different transaction; the recorded lock is not replaced.")
+        return {"status": "confirmed", "escrow_id": escrow_id, "tx_hash": vault.escrow_tx_hash, "sequence": vault.escrow_sequence,
+                "already_confirmed": True, "next_step": "Vault is already locked by this transaction. Nothing was submitted again."}
+
     try:
         from xrpl.models.transactions import Transaction
         _vault_network = getattr(vault, "network", "mainnet") or "mainnet"
@@ -11909,7 +11973,7 @@ async def submit_escrow_transaction(escrow_id: str, body: dict, db: Session = De
         result  = await client.request(SubmitOnly(tx_blob=tx_blob))
         res     = result.result
         engine  = res.get("engine_result", "")
-        tx_hash = res.get("tx_json", {}).get("hash") or res.get("hash", "")
+        tx_hash = res.get("tx_json", {}).get("hash") or res.get("hash", "") or blob_hash   # the blob's own hash when the node omits it
 
         if engine == "telCAN_NOT_QUEUE":
             raise HTTPException(
@@ -11932,7 +11996,7 @@ async def submit_escrow_transaction(escrow_id: str, body: dict, db: Session = De
     _poll_client = AsyncJsonRpcClient(_xrpl_url_for_network(_vault_network))
     validated = False
     poll_engine = engine
-    sequence = res.get("tx_json", {}).get("Sequence")
+    sequence = res.get("tx_json", {}).get("Sequence") or decoded_tx.get("Sequence")
     if tx_hash:
         for _attempt in range(8):
             await asyncio.sleep(1)
