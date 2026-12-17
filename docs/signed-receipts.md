@@ -39,6 +39,17 @@ A receipt never contains a fulfillment, evaluate token, seed, key, email, submis
 
 `receipt` is on the evaluate PASS and FAIL responses and on `GET /escrow/{id}`, and `GET /escrow/{id}/receipt` returns `{receipt, jwks_url}` (404 if there is none). The MCP tools `evaluate_escrow_work` and `get_escrow_info` pass it through. No receipt is issued for HELD or INCONCLUSIVE results.
 
+## x402 offer-receipt format
+
+The same release facts are also offered in the x402 offer-and-receipt envelope (extension v0.6, optional). Additive: `receipt` and its verification do not change.
+
+- Field `x402_receipt` = `{"offer-receipt": {"info": {"receipt": {"format": "jws", "signature": "<compact JWS>"}}}}`, next to `receipt` on the evaluate PASS response, `GET /escrow/{id}` and `GET /escrow/{id}/receipt`. The MCP tools `evaluate_escrow_work` and `get_escrow_info` pass it through.
+- JWS header is exactly `{"alg": "ES256", "kid": "did:web:mcp.cryptovault.co.uk#agenttrust-receipt-1"}`. Payload is exactly six fields, sorted keys, no spaces: `version` (1), `network`, `resourceUrl`, `payer`, `issuedAt`, `transaction` (the release hash), copied from the stored receipt. Same key as the escrow receipt.
+- Only for a PASS receipt with status Success and a release hash. It is left out for FAIL, cancelled and overturned outcomes and before release. The signature is stable for a given stored receipt.
+- Key: `GET /.well-known/did.json` is the did:web document with the public key as verification method `did:web:mcp.cryptovault.co.uk#agenttrust-receipt-1` (public key only; 404 while signing is off). The same key is in `/.well-known/jwks.json`.
+- Verify: `POST /receipts/verify` with `{"x402_receipt": <envelope>}` returns `{verified, format: "x402-offer-receipt-jws", payload, kid, matches}`.
+- Not included: signed offers and the x402 arbiter receipt (see `docs/x402-arbiter.md`).
+
 ## How to verify
 
 1. Offline: fetch `GET /.well-known/jwks.json` (an RFC 7517 key set; `{"keys":[]}` when signing is off), pick the key whose `kid` matches the JWS header, and verify the ES256 signature with any JWS library. Check `iss` yourself. A zero-dependency Node 18+ example is in `examples/receipt-verifier/`.

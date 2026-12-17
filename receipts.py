@@ -3,7 +3,8 @@
 A receipt is a compact JWS (header.payload.signature) that a buyer's auditor or another agent can keep and verify
 offline against the public key published at /.well-known/jwks.json. It records the job terms (as a hash), the verdict,
 the gate results and the XRPL escrow hashes. It is not a full AP2 Payment Receipt (there is no Checkout or Payment
-Mandate chain here) and not an x402 offer-receipt; field names follow both loosely so those stacks can map it.
+Mandate chain here). The same facts are also offered in the x402 offer-receipt envelope (build_x402_receipt); field names
+follow both loosely so those stacks can map it.
 
 This module is pure: it knows nothing about the database or referee.py. Callers pass plain values in, and get a JWS or
 None out. If RECEIPT_SIGNING_KEY is unset or unusable nothing is signed and every caller carries on without a receipt.
@@ -224,3 +225,107 @@ router = APIRouter()
 async def jwks():
     """Public key for verifying escrow receipts. No secrets; empty key set when receipts are off."""
     return JSONResponse(public_jwks(), headers={"Cache-Control": "public, max-age=300"})
+
+
+# ---- x402 offer-and-receipt extension (v0.6): {"format": "jws", "signature": <compact JWS>} -------------------------------
+DID = "did:web:mcp.cryptovault.co.uk"
+X402_FIELDS = ("issuedAt", "network", "payer", "resourceUrl", "transaction", "version")   # sorted; exactly these six, nothing else
+
+
+def x402_kid() -> str:
+    return f"{DID}#{kid()}"
+
+
+def did_document() -> Optional[dict]:
+    """did:web document listing the receipt public key (no private material), or None while receipt signing is off."""
+    jwks_ = public_jwks()
+    if not jwks_["keys"]:
+        return None
+    jwk = {k: v for k, v in jwks_["keys"][0].items() if k in ("kty", "crv", "x", "y")}
+    return {"@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/suites/jws-2020/v1"],
+            "id": DID,
+            "verificationMethod": [{"id": x402_kid(), "type": "JsonWebKey2020", "controller": DID, "publicKeyJwk": jwk}],
+            "assertionMethod": [x402_kid()]}
+
+
+def x402_payload(claims: Optional[dict]) -> Optional[dict]:
+    """The six x402 fields from a stored receipt's claims, only for a PASS / Success receipt that has a release hash."""
+    c = claims or {}
+    if c.get("verdict") != "PASS" or c.get("status") != "Success" or not c.get("transaction") or c.get("error"):
+        return None
+    out = {k: c.get(k) for k in X402_FIELDS}
+    return out if all(v is not None for v in out.values()) else None
+
+
+def build_x402_receipt(claims: Optional[dict]) -> Optional[dict]:
+    """{"format": "jws", "signature": JWS} for a released PASS receipt, else None. Same key as the escrow receipt; the header is
+    exactly {alg, kid} with the DID URL kid; the payload is the six fields, sorted keys, no spaces. Never raises."""
+    key = _load_private_key()
+    payload = x402_payload(claims)
+    if key is None or payload is None:
+        return None
+    try:
+        from jwt.api_jws import PyJWS
+        body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        jws = PyJWS().encode(body, key, algorithm=ALG, headers={"kid": x402_kid(), "typ": None})
+        return {"format": "jws", "signature": jws}
+    except Exception:
+        logger.error("x402 receipt signing failed")
+        return None
+
+
+_x402_cache: dict = {}
+
+
+def x402_field(receipt_jws: Optional[str]) -> Optional[dict]:
+    """The `x402_receipt` response field for a stored receipt, or None (leave the field out). ECDSA signatures differ on every
+    call, so the envelope is cached per stored receipt and key: repeated reads return the same signature."""
+    key = _load_private_key()
+    ck = (receipt_jws, kid(), id(key))
+    if ck not in _x402_cache:
+        env = build_x402_receipt(decode_unverified(receipt_jws))
+        if len(_x402_cache) > 2000:
+            _x402_cache.clear()
+        _x402_cache[ck] = {"offer-receipt": {"info": {"receipt": env}}} if env else None
+    return _x402_cache[ck]
+
+
+def verify_x402(envelope, jwks: Optional[dict] = None) -> dict:
+    """Verify an x402 receipt envelope (or its bare signature) against our key set; returns the payload."""
+    sig = envelope.get("signature") if isinstance(envelope, dict) else envelope
+    if isinstance(envelope, dict) and envelope.get("format") != "jws":
+        raise ReceiptError("malformed", 'Expected {"format": "jws", "signature": ...}.')
+    jwks = jwks if jwks is not None else public_jwks()
+    if not isinstance(sig, str) or sig.count(".") != 2:
+        raise ReceiptError("malformed", "The signature is not a compact JWS.")
+    try:
+        header = jwt.get_unverified_header(sig)
+    except Exception:
+        raise ReceiptError("malformed", "The receipt header could not be read.")
+    if header.get("alg") != ALG or not str(header.get("kid", "")).startswith(DID + "#"):
+        raise ReceiptError("bad_header", f"Expected alg {ALG} and a kid that is a {DID} DID URL.")
+    if not jwks.get("keys"):
+        raise ReceiptError("no_keys", "This server has no receipt signing key published.")
+    jwk = next((k for k in jwks["keys"] if k.get("kid") == header["kid"].split("#", 1)[1]), None)
+    if jwk is None:
+        raise ReceiptError("unknown_kid", "The receipt was signed with a key this server does not publish.")
+    try:
+        public = jwt.algorithms.ECAlgorithm.from_jwk(json.dumps(jwk))
+        from jwt.api_jws import PyJWS
+        payload = json.loads(PyJWS().decode(sig, public, algorithms=[ALG]))
+    except jwt.InvalidSignatureError:
+        raise ReceiptError("bad_signature", "The signature does not match the published key.")
+    except Exception:
+        raise ReceiptError("malformed", "The receipt could not be verified.")
+    if not isinstance(payload, dict) or tuple(sorted(payload)) != X402_FIELDS:
+        raise ReceiptError("bad_payload", f"The payload must have exactly these fields: {', '.join(X402_FIELDS)}.")
+    return payload
+
+
+@router.get("/.well-known/did.json", include_in_schema=False)
+async def did_json():
+    """did:web document for the receipt key. 404 while receipt signing is off."""
+    doc = did_document()
+    if doc is None:
+        return JSONResponse({"detail": "Receipt signing is off."}, status_code=404)
+    return JSONResponse(doc, headers={"Cache-Control": "public, max-age=300"})

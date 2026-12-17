@@ -15,6 +15,20 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.47] - 2026-12-17
+### Fixed
+- `POST /escrow/{id}/submit` decodes the signed blob before submitting and returns 400 (nothing submitted) unless it is an EscrowCreate from the vault's buyer (in XLS-75 delegation the buyer stays the Account) with this vault's Condition and Destination. A malformed blob is also a 400 (T160)
+- `POST /escrow/{id}/fund` returns 400 unless the EscrowCreate carries the vault's Condition (case-insensitive) and Destination, or if the ledger result is not tesSUCCESS; the vault stays AWAITING_FUNDING. It now stores `escrow_sequence` and `escrow_owner` from the transaction (T162)
+- `POST /escrow/{id}/confirm` requires the on-chain Condition to match even when the field is absent (T161)
+- `/confirm` and `/submit` record a lock once: a vault that already has an `escrow_tx_hash` answers 409 for a different transaction and 200 (`already_confirmed`, nothing resubmitted) for the same one. `/submit` uses the blob's own hash when the node omits it (T161)
+### Added
+- x402 offer-receipt format next to the signed escrow receipt: `x402_receipt` = `{"offer-receipt": {"info": {"receipt": {"format": "jws", "signature": <compact JWS>}}}}` on the evaluate PASS response, `GET /escrow/{id}` and `GET /escrow/{id}/receipt`. Header is exactly `{alg: ES256, kid: did:web:mcp.cryptovault.co.uk#agenttrust-receipt-1}`; the payload is only version, network, resourceUrl, payer, issuedAt and transaction (sorted keys, no spaces) copied from the stored receipt, signed with the same `RECEIPT_SIGNING_KEY`. Present only for a PASS, Success receipt with a release hash (so not on FAIL, cancelled, overturned or before release); the field is left out otherwise. `receipt` and its verification are unchanged (T164, T165, T167, T168)
+- `GET /.well-known/did.json`: did:web document with the receipt public key as `did:web:mcp.cryptovault.co.uk#agenttrust-receipt-1` (public key only; 404 while receipt signing is off) (T166)
+- `POST /receipts/verify` also accepts `{"x402_receipt": <envelope>}` and reports `format: x402-offer-receipt-jws` (T164)
+- Before auto-finish submits EscrowFinish it reads the owner's escrow objects and logs a warning if another live escrow has the same Condition and Destination. Log only; the release is never blocked (T163)
+
+---
+
 ## [7.0.46] - 2026-12-15
 ### Added
 - `GET` and `HEAD /logo.png`: the repo-root `logo.png` as `image/png` with `Cache-Control: public, max-age=86400` (not in the schema; a 404 if the file is absent) (T156)
