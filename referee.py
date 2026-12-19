@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.47"
+APP_VERSION = "7.0.48"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -569,6 +569,136 @@ def _cache_invalidate_jobs():
 
 
 # ---------------------------------------------------------------------------
+# Single-item detail cache: GET /jobs/{id} and GET /marketplace/skills/{id} are served from memory so a poller cannot keep
+# Neon awake. A hit never opens a DB session. Entries are dropped by _cache_invalidate_job / _cache_invalidate_skill, which a
+# session listener calls after every committed change to a job, its bids, its messages or its linked escrow vault; the TTL is
+# only a backstop. An expired entry is kept (until LRU eviction) so it can be served if the DB is down.
+# ---------------------------------------------------------------------------
+from collections import OrderedDict as _OrderedDict
+_DETAIL_TTL_OPEN     = 3600        # seconds: open job / active skill
+_DETAIL_TTL_TERMINAL = 6 * 3600    # completed, cancelled, expired
+_DETAIL_TTL_MISSING  = 3600        # negative cache (404)
+_DETAIL_CACHE_MAX    = 500
+_DETAIL_MISSING_MAX  = 200         # random IDs cannot push real entries out or bloat memory
+_detail_cache: "_OrderedDict[str, dict]" = _OrderedDict()   # key -> {"data": dict, "expires": float}
+_detail_missing: "_OrderedDict[str, float]" = _OrderedDict()  # key -> expires
+_JOB_TERMINAL = ("completed", "cancelled", "expired")
+_SKILL_TERMINAL = ("cancelled", "expired", "deleted", "closed")
+
+
+def _detail_lookup(key: str):
+    """(state, data): ("fresh", data), ("missing", None) for a live negative entry, ("stale", data) for an expired entry, or ("miss", None)."""
+    now = time.time()
+    exp = _detail_missing.get(key)
+    if exp is not None:
+        if now < exp:
+            _detail_missing.move_to_end(key)
+            return "missing", None
+        del _detail_missing[key]
+    ent = _detail_cache.get(key)
+    if ent is None:
+        return "miss", None
+    _detail_cache.move_to_end(key)
+    return ("fresh" if now < ent["expires"] else "stale"), ent["data"]
+
+
+def _detail_store(key: str, data: dict, ttl: float):
+    _detail_missing.pop(key, None)
+    _detail_cache[key] = {"data": data, "expires": time.time() + ttl}
+    _detail_cache.move_to_end(key)
+    while len(_detail_cache) > _DETAIL_CACHE_MAX:
+        _detail_cache.popitem(last=False)
+
+
+def _detail_store_missing(key: str):
+    _detail_cache.pop(key, None)
+    _detail_missing[key] = time.time() + _DETAIL_TTL_MISSING
+    _detail_missing.move_to_end(key)
+    while len(_detail_missing) > _DETAIL_MISSING_MAX:
+        _detail_missing.popitem(last=False)
+
+
+def _cache_invalidate_job(job_id: str):
+    """Forget the cached detail (and any cached 404) of one job. Safe to call from anywhere."""
+    if job_id:
+        _detail_cache.pop(f"job:{job_id}", None)
+        _detail_missing.pop(f"job:{job_id}", None)
+
+
+def _cache_invalidate_skill(skill_id: str):
+    if skill_id:
+        _detail_cache.pop(f"skill:{skill_id}", None)
+        _detail_missing.pop(f"skill:{skill_id}", None)
+
+
+def _cache_invalidate_jobs_of_escrow(escrow_id: str):
+    """A vault changed: drop every cached job that points at it (its detail carries the release / cancel / verdict fields)."""
+    for k in [k for k, e in _detail_cache.items() if k.startswith("job:") and e["data"].get("escrow_id") == escrow_id]:
+        _detail_cache.pop(k, None)
+
+
+def _detail_keys_for(obj):
+    """Which cache entries a changed ORM object affects: ('job', id), ('skill', id) or ('escrow', id)."""
+    if isinstance(obj, JobPosting):
+        return [("job", obj.id)]
+    if isinstance(obj, (Bid, JobMessage)):
+        return [("job", obj.job_id)]
+    if isinstance(obj, SkillListing):
+        return [("skill", obj.id)]
+    if isinstance(obj, EscrowVault):
+        return [("escrow", obj.escrow_id)]
+    return []
+
+
+@event.listens_for(Session, "after_flush")
+def _detail_cache_collect(session, flush_context):
+    """Remember what this transaction touched (it is only invalidated once the transaction commits)."""
+    pending = session.info.setdefault("_detail_inval", set())
+    for obj in list(session.new) + list(session.dirty) + list(session.deleted):
+        pending.update(_detail_keys_for(obj))
+
+
+@event.listens_for(Session, "after_commit")
+def _detail_cache_apply(session):
+    for kind, ident in session.info.pop("_detail_inval", ()):
+        if kind == "job":
+            _cache_invalidate_job(ident)
+        elif kind == "skill":
+            _cache_invalidate_skill(ident)
+        elif kind == "escrow":
+            _cache_invalidate_jobs_of_escrow(ident)
+
+
+@event.listens_for(Session, "after_rollback")
+def _detail_cache_forget(session):
+    session.info.pop("_detail_inval", None)
+
+
+_job_detail_rate_buckets: dict = {}
+JOB_DETAIL_RATE_LIMIT  = 60      # GET /jobs/{id} and GET /marketplace/skills/{id} per IP per hour
+JOB_DETAIL_RATE_WINDOW = 3600
+
+
+def _check_job_detail_rate(ip: str) -> bool:
+    now = time.time()
+    bucket = _bucket_for(_job_detail_rate_buckets, ip, JOB_DETAIL_RATE_WINDOW, now)
+    while bucket and now - bucket[0] > JOB_DETAIL_RATE_WINDOW:
+        bucket.popleft()
+    if len(bucket) >= JOB_DETAIL_RATE_LIMIT:
+        return False
+    bucket.append(now)
+    return True
+
+
+def _job_detail_rate_limited(request) -> Optional[JSONResponse]:
+    if _check_job_detail_rate(_client_ip(request)):
+        return None
+    return JSONResponse({"detail": {"error": "Rate limit exceeded",
+                                    "message": f"At most {JOB_DETAIL_RATE_LIMIT} lookups per hour per IP. Poll GET /jobs for the list instead."}},
+                        status_code=429, headers={"Retry-After": str(JOB_DETAIL_RATE_WINDOW)})
+
+
+# ---------------------------------------------------------------------------
 # Job-list snapshot — served from memory; DB never queried on GET /marketplace/jobs
 # or GET /jobs. Refreshed hourly by _hourly_db_window (and immediately after writes).
 # ---------------------------------------------------------------------------
@@ -643,6 +773,16 @@ async def _refresh_jobs_snapshot(db_session=None):
                 })
 
             _on_db_success()
+            for _oj in open_jobs[:50]:                      # warm the detail cache for open jobs that are not already fresh
+                try:
+                    if _detail_lookup(f"job:{_oj['id']}")[0] != "fresh":
+                        _d = _build_job_detail(db, _oj["id"])
+                        if _d is not None:
+                            _detail_store(f"job:{_oj['id']}", _d, _DETAIL_TTL_OPEN)
+                except Exception as _we:
+                    logger.debug(f"job detail warm skipped: {type(_we).__name__}")
+                    try: db.rollback()
+                    except Exception: pass
             async with _jobs_snapshot_lock:
                 _jobs_snapshot["marketplace_jobs"] = marketplace
                 _jobs_snapshot["open_jobs"] = open_jobs
@@ -14211,12 +14351,47 @@ async def list_jobs(
     }
 
 
-@app.get("/jobs/{job_id}")
-async def get_job(job_id: str, db: Session = Depends(get_db)):
-    """Get job details and all current bids."""
+def _serve_detail(key: str, what: str, ident: str, build, terminal):
+    """Serve one item from the detail cache; the DB is opened only on a miss or an expired entry. If the DB is down an expired
+    entry is served; with nothing cached the answer is a clean 503."""
+    state, data = _detail_lookup(key)
+    if state == "fresh":
+        return data
+    if state == "missing":
+        raise HTTPException(status_code=404, detail=f"{what} '{ident}' not found.")
+    def unavailable():
+        if state == "stale":
+            return data
+        raise HTTPException(status_code=503, detail={"error": "database unavailable", "retry_after": 60})
+    if not _db_available:
+        return unavailable()
+    db = None
+    try:
+        db = SessionLocal()
+        out = build(db)
+        _on_db_success()
+    except (SAOperationalError, SAInterfaceError, SADBAPIError) as e:
+        _on_db_failure()
+        logger.warning(f"{key}: DB error on cache miss ({type(e).__name__}); {'serving stale' if state == 'stale' else 'no cached copy'}")
+        return unavailable()
+    finally:
+        try:
+            if db is not None:
+                db.close()
+        except Exception:
+            pass
+    if out is None:
+        _detail_store_missing(key)
+        raise HTTPException(status_code=404, detail=f"{what} '{ident}' not found.")
+    _detail_store(key, out, _DETAIL_TTL_TERMINAL if terminal(out) else _DETAIL_TTL_OPEN)
+    return out
+
+
+def _build_job_detail(db, job_id: str) -> Optional[dict]:
+    """The GET /jobs/{id} payload, or None when there is no such job."""
     job = db.query(JobPosting).filter(JobPosting.id == job_id).first()
     if not job:
-        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        return None
 
     bids = db.query(Bid).filter(Bid.job_id == job_id).order_by(Bid.created_at.asc()).all()
 
@@ -14300,6 +14475,16 @@ async def get_job(job_id: str, db: Session = Depends(get_db)):
         "bids":          bids_out,
         **escrow_proof,
     }
+
+
+@app.get("/jobs/{job_id}")
+async def get_job(job_id: str, request: Request):
+    """Get job details and all current bids. Served from memory; limited to 60 lookups per hour per IP."""
+    limited = _job_detail_rate_limited(request)
+    if limited is not None:
+        return limited
+    return _serve_detail(f"job:{job_id}", "Job", job_id, lambda db: _build_job_detail(db, job_id),
+                         lambda d: d.get("status") in _JOB_TERMINAL)
 
 
 @app.post("/jobs/{job_id}/bid")
@@ -14975,17 +15160,11 @@ async def marketplace_skills(
     }
 
 
-@app.get("/marketplace/skills/{skill_id}")
-async def get_skill_listing(skill_id: str, db: Session = Depends(get_db)):
-    """
-    Get a single skill listing by ID.
-
-    Returns full details including the poster's XRPL wallet address for direct hire.
-    Use the returned poster address as worker_address in create_escrow_vault().
-    """
+def _build_skill_detail(db, skill_id: str) -> Optional[dict]:
+    """The GET /marketplace/skills/{id} payload, or None when there is no such listing."""
     listing = db.query(SkillListing).filter(SkillListing.id == skill_id).first()
     if not listing:
-        raise HTTPException(status_code=404, detail=f"Skill listing '{skill_id}' not found.")
+        return None
 
     now = datetime.now(timezone.utc)
     is_expired = listing.expires_at and listing.expires_at.replace(tzinfo=timezone.utc) < now
@@ -15016,6 +15195,21 @@ async def get_skill_listing(skill_id: str, db: Session = Depends(get_db)):
             f"Pay $0.10 protocol fee (XRP/RLUSD) to rmcSrkpZ2i2kuvtCPeTVetee9SixP4djR first."
         ) if listing.poster else None,
     }
+
+
+@app.get("/marketplace/skills/{skill_id}")
+async def get_skill_listing(skill_id: str, request: Request):
+    """
+    Get a single skill listing by ID. Served from memory; limited to 60 lookups per hour per IP.
+
+    Returns full details including the poster's XRPL wallet address for direct hire.
+    Use the returned poster address as worker_address in create_escrow_vault().
+    """
+    limited = _job_detail_rate_limited(request)
+    if limited is not None:
+        return limited
+    return _serve_detail(f"skill:{skill_id}", "Skill listing", skill_id, lambda db: _build_skill_detail(db, skill_id),
+                         lambda d: d.get("status") in _SKILL_TERMINAL or bool(d.get("is_expired")))
 
 
 @app.post("/marketplace/skills")

@@ -15,6 +15,17 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.48] - 2026-12-19
+### Changed
+- `GET /jobs/{job_id}` and `GET /marketplace/skills/{skill_id}` are served from an in-memory detail cache and no longer take a database session on a hit, so a poller cannot keep Neon awake. Open jobs and active skills are cached for 60 minutes, completed, cancelled and expired ones for 6 hours, and a 404 for 60 minutes (at most 200 missing IDs held). The cache holds at most 500 entries, least recently used out (T169)
+- Every committed change to a job, its bids, its messages, its skill listing or its linked escrow vault drops the affected entry (`_cache_invalidate_job`, `_cache_invalidate_skill`, called from a session listener so every write path is covered, including release and cancel by the sweepers); a rolled-back change does not. A new job replaces a cached 404 (T170)
+- If the database is down on a miss, an expired cached copy is served; with nothing cached the answer is a clean 503 `database unavailable` (T172)
+- The hourly and post-write job snapshot refresh also warms the detail cache for up to 50 open jobs that are not already cached (T169)
+### Added
+- `GET /jobs/{job_id}` and `GET /marketplace/skills/{skill_id}` are limited to 60 requests per hour per IP (one shared budget); beyond that, HTTP 429 with `Retry-After: 3600` (T171)
+
+---
+
 ## [7.0.47] - 2026-12-17
 ### Fixed
 - `POST /escrow/{id}/submit` decodes the signed blob before submitting and returns 400 (nothing submitted) unless it is an EscrowCreate from the vault's buyer (in XLS-75 delegation the buyer stays the Account) with this vault's Condition and Destination. A malformed blob is also a 400 (T160)
