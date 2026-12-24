@@ -15,6 +15,15 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.49] - 2026-12-24
+### Added
+- Testnet sponsor daily XRP cap, `TESTNET_SPONSOR_DAILY_CAP_XRP` (default 5000; an unparsable, zero or negative value falls back to the default). A payment that would take the day's total over the cap is not made, and the public faucet is not used instead; callers get their usual retryable `funding_failed` 503. The payment-count cap and its faucet fallback are unchanged. The release signer top-up is exempt from the cap (T173)
+- Per-IP limit on sponsor-funded testnet payments per UTC day: `TESTNET_SPONSOR_IP_DAILY_MAX` (default 20) on the REST routes and `TESTNET_SPONSOR_IP_DAILY_MAX_MCP` (default 100) on `/mcp` and `/mcp-core`, whose hosted clients share a few egress IPs. Over the limit: HTTP 429 `sponsor_ip_limit` with `Retry-After` set to the seconds until 00:00 UTC, nothing paid, no faucet. A pair (buyer and worker) is checked once before either is paid. Calls with no known IP (the signer top-up) skip it (T174)
+- MCP `create_testnet_wallet` now sees the caller's IP (set around each `/mcp` and `/mcp-core` call), so it is limited like the REST route. `POST /testnet/wallet`, `/testnet/try/start` and `/enterprise/testnet/fund` set the IP before funding; the existing route limits are unchanged (T175)
+- `GET /health` `testnet_sponsor` now also has `funded_today_xrp`, `funded_today_count`, `daily_cap_xrp`, `cap_hit`, `day` (UTC) and `since` (process start). They come from memory, so they show while `db` is `unavailable`. All counters, the cap and the per-IP counts live in memory and reset on a restart or deploy (T176)
+
+---
+
 ## [7.0.48] - 2026-12-19
 ### Changed
 - `GET /jobs/{job_id}` and `GET /marketplace/skills/{skill_id}` are served from an in-memory detail cache and no longer take a database session on a hit, so a poller cannot keep Neon awake. Open jobs and active skills are cached for 60 minutes, completed, cancelled and expired ones for 6 hours, and a 404 for 60 minutes (at most 200 missing IDs held). The cache holds at most 500 entries, least recently used out (T169)
