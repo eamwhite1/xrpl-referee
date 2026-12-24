@@ -164,6 +164,16 @@ async def try_testnet_demo() -> dict:
     """
     Run a full testnet escrow in one call (2 free wallets, lock, submit, PASS, release; about 30 s) and get the explorer links, escrow_id, verdict and next steps. Test XRP only, no setup.
     """
+    try:
+        import referee as _ref
+    except ImportError:
+        _ref = None
+    if _ref is not None:
+        # In-process, so the demo limit applies to this caller's IP (set by the /mcp dispatch), not to the server's own address.
+        try:
+            return await _ref._testnet_demo_for_ip(_ref._current_request_ip.get() or "unknown")
+        except _ref.HTTPException as _e:
+            raise RuntimeError(f"Testnet demo failed http_{_e.status_code}: {_e.detail}")
     async with httpx.AsyncClient(timeout=90.0) as client:
         res = await client.post(
             f"{REFEREE_BASE}/testnet/demo",
