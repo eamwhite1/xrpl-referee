@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.48"
+APP_VERSION = "7.0.49"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -1319,6 +1319,15 @@ if _mcp_http_app is not None:
 
             class _MCPPassthrough:
                 async def __call__(self, scope, receive, send):
+                    _ip_tok = _current_request_ip.set(_client_ip(request))       # lets create_testnet_wallet see the caller's IP
+                    _scope_tok = _sponsor_ip_scope.set("mcp")
+                    try:
+                        await self._run(scope, receive, send)
+                    finally:
+                        _sponsor_ip_scope.reset(_scope_tok)
+                        _current_request_ip.reset(_ip_tok)
+
+                async def _run(self, scope, receive, send):
                     body_idx = [0]
                     async def replay():
                         if body_idx[0] == 0:
@@ -1446,6 +1455,7 @@ def health_check():
             "status": _testnet_sponsor_state["status"],
             "address": _testnet_sponsor_state["address"] or (_sponsor_wallet().address if _sponsor_wallet() else None),
             "balance_xrp": _testnet_sponsor_state["balance_xrp"],
+            **_sponsor_health(),
         },
         "free_ai": {
             "enabled": os.getenv("TRY_AI_ENABLED", "true").lower() == "true",
@@ -18647,11 +18657,15 @@ async def enterprise_testnet_fund(req: FundTestnetRequest, request: Request, acc
     if used + len(addrs) > TESTNET_FUND_PER_ACCOUNT_DAILY:
         raise HTTPException(status_code=429, detail={"error": "testnet_fund_limit", "reason": f"{TESTNET_FUND_PER_ACCOUNT_DAILY} test-wallet top-ups per account per day"})
     results = []
-    for a in addrs:
-        res = await _testnet_fund_address(a)
-        if res["funded"]:
-            _enterprise_testnet_fund_counter[key] = _enterprise_testnet_fund_counter.get(key, 0) + 1
-        results.append(res)
+    _ip_tok = _current_request_ip.set(_client_ip(request))
+    try:
+        for a in addrs:
+            res = await _testnet_fund_address(a)
+            if res["funded"]:
+                _enterprise_testnet_fund_counter[key] = _enterprise_testnet_fund_counter.get(key, 0) + 1
+            results.append(res)
+    finally:
+        _current_request_ip.reset(_ip_tok)
     # Give the faucet-funded accounts a moment to validate
     if any(r["funded"] for r in results):
         await asyncio.sleep(6)
@@ -18678,7 +18692,11 @@ async def testnet_wallet(request: Request):
         raise HTTPException(status_code=429, detail={"error": "wallet_limit_reached", "reason": "20 testnet wallets per IP per day"})
     _testnet_wallet_counter[day_key] = count + 1
 
-    w = await _create_funded_testnet_wallet()
+    _ip_tok = _current_request_ip.set(raw_ip)
+    try:
+        w = await _create_funded_testnet_wallet()
+    finally:
+        _current_request_ip.reset(_ip_tok)
     return {
         "address": w["address"],
         "seed": w["seed"],
@@ -18746,14 +18764,96 @@ TESTNET_SPONSOR_WORKER_XRP  = 15
 TESTNET_SPONSOR_KEEP_XRP    = 25      # the sponsor never pays out below this balance
 TESTNET_SPONSOR_LOW_XRP     = 500     # the scheduled job asks the faucet for more below this
 TESTNET_SPONSOR_DAILY_MAX   = int(os.getenv("TESTNET_SPONSOR_DAILY_MAX", "400"))
+TESTNET_SPONSOR_CAP_DEFAULT_XRP = 5000.0      # about 100 buyer wallets a day; 0, negative or unparsable env values fall back to this
+TESTNET_SPONSOR_IP_DEFAULT      = 20          # sponsor-funded payments per IP per UTC day on the REST routes
+TESTNET_SPONSOR_IP_MCP_DEFAULT  = 100         # on /mcp and /mcp-core: hosted MCP clients share a few egress IPs
+
+
+def _env_number(name: str, default, cast):
+    try:
+        v = cast(os.getenv(name, "").strip())
+        return v if v > 0 else default
+    except Exception:
+        return default
+
+
+def _sponsor_cap_xrp() -> float:
+    return _env_number("TESTNET_SPONSOR_DAILY_CAP_XRP", TESTNET_SPONSOR_CAP_DEFAULT_XRP, float)
+
+
+def _sponsor_ip_limit(scope: str) -> int:
+    if scope == "mcp":
+        return _env_number("TESTNET_SPONSOR_IP_DAILY_MAX_MCP", TESTNET_SPONSOR_IP_MCP_DEFAULT, int)
+    return _env_number("TESTNET_SPONSOR_IP_DAILY_MAX", TESTNET_SPONSOR_IP_DEFAULT, int)
 TESTNET_SIGNER_MIN_XRP      = 20.0
 TESTNET_MAINT_INTERVAL_S    = 1800
 TESTNET_RELEASE_RETRY_MIN   = 3
 
 _testnet_signer_state  = {"status": "unknown", "balance_xrp": None, "checked_at": None}
 _testnet_sponsor_state = {"address": None, "balance_xrp": None, "status": "unknown", "checked_at": None}
-_testnet_sponsor_daily = {"day": None, "count": 0}
+_testnet_sponsor_daily = {"day": None, "count": 0, "xrp": 0.0, "cap_hit": False}
+_testnet_sponsor_ips: dict = {"day": None, "ips": {}}          # ip -> sponsor-funded payments today (memory only)
+_SPONSOR_IPS_MAX = 20_000
+_PROCESS_START_ISO = datetime.now(timezone.utc).isoformat()
+_sponsor_ip_scope: _contextvars.ContextVar = _contextvars.ContextVar("_sponsor_ip_scope", default="rest")
+_sponsor_exempt: _contextvars.ContextVar = _contextvars.ContextVar("_sponsor_exempt", default=False)
 _sponsor_lock = asyncio.Lock()
+
+
+def _sponsor_roll_day() -> None:
+    """Start a new UTC day: counters and per-IP counts reset."""
+    today = datetime.utcnow().date()
+    d = _testnet_sponsor_daily
+    if d.get("day") != today:
+        d.update({"day": today, "count": 0, "xrp": 0.0, "cap_hit": False})
+    d.setdefault("xrp", 0.0); d.setdefault("cap_hit", False)
+    if _testnet_sponsor_ips.get("day") != today:
+        _testnet_sponsor_ips.update({"day": today, "ips": {}})
+
+
+def _sponsor_cap_exceeded(xrp: float) -> bool:
+    _sponsor_roll_day()
+    if _testnet_sponsor_daily["xrp"] + xrp > _sponsor_cap_xrp():
+        _testnet_sponsor_daily["cap_hit"] = True
+        return True
+    return False
+
+
+def _seconds_to_utc_midnight() -> int:
+    now = datetime.utcnow()
+    return max(1, int((datetime(now.year, now.month, now.day) + timedelta(days=1) - now).total_seconds()))
+
+
+def _enforce_sponsor_ip_limit(needed: int = 1) -> None:
+    """429 when the caller's IP has used its sponsor-funded payments for the UTC day. No known IP (the signer top-up) skips this."""
+    ip = _current_request_ip.get()
+    if not ip:
+        return
+    _sponsor_roll_day()
+    limit = _sponsor_ip_limit(_sponsor_ip_scope.get())
+    if _testnet_sponsor_ips["ips"].get(ip, 0) + needed > limit:
+        raise HTTPException(
+            status_code=429, headers={"Retry-After": str(_seconds_to_utc_midnight())},
+            detail={"error": "sponsor_ip_limit",
+                    "message": f"This address has used its {limit} free testnet funding payments for today (UTC). Try again after 00:00 UTC."})
+
+
+def _record_sponsor_ip() -> None:
+    ip = _current_request_ip.get()
+    if not ip:
+        return
+    ips = _testnet_sponsor_ips["ips"]
+    if ip not in ips and len(ips) >= _SPONSOR_IPS_MAX:
+        for k in list(ips)[: _SPONSOR_IPS_MAX // 4]:
+            del ips[k]
+    ips[ip] = ips.get(ip, 0) + 1
+
+
+def _sponsor_health() -> dict:
+    _sponsor_roll_day()
+    d = _testnet_sponsor_daily
+    return {"funded_today_xrp": d["xrp"], "funded_today_count": d["count"], "daily_cap_xrp": _sponsor_cap_xrp(),
+            "cap_hit": bool(d["cap_hit"]), "day": str(d["day"]), "since": _PROCESS_START_ISO}
 _sponsor_wallet_cache: dict = {}
 
 
@@ -18783,19 +18883,21 @@ async def _testnet_balance_xrp(client, address: str):
     return None
 
 
-async def _sponsor_pay(addr: str, xrp: float) -> bool:
-    """Plain Payment from the sponsor. False (never raises) when unconfigured, low, capped or failed."""
+async def _sponsor_pay(addr: str, xrp: float, exempt_cap: bool = False) -> bool:
+    """Plain Payment from the sponsor. False (never raises) when unconfigured, low, capped or failed. The daily XRP cap is
+    checked inside the lock; `exempt_cap` is for the release signer top-up only."""
     from xrpl.models.transactions import Payment
     w = _sponsor_wallet()
     if not w:
         return False
-    today = datetime.utcnow().date()
-    if _testnet_sponsor_daily["day"] != today:
-        _testnet_sponsor_daily.update({"day": today, "count": 0})
+    _sponsor_roll_day()
     if _testnet_sponsor_daily["count"] >= TESTNET_SPONSOR_DAILY_MAX:
         logger.warning("Testnet sponsor daily cap reached; using the faucet")
         return False
     async with _sponsor_lock:
+        if not exempt_cap and _sponsor_cap_exceeded(xrp):
+            logger.warning("Testnet sponsor daily XRP cap reached; not paying")
+            return False
         client = AsyncJsonRpcClient(XRPL_TESTNET_URL)
         try:
             bal = await _testnet_balance_xrp(client, w.address)
@@ -18805,7 +18907,10 @@ async def _sponsor_pay(addr: str, xrp: float) -> bool:
                 return False
             tx = Payment(account=w.address, destination=addr, amount=str(int(xrp * 1_000_000)))
             await async_submit_and_wait(tx, client, w)
+            _sponsor_roll_day()
             _testnet_sponsor_daily["count"] += 1
+            _testnet_sponsor_daily["xrp"] += xrp
+            _record_sponsor_ip()
             _testnet_sponsor_state["status"] = "ok"
             return True
         except Exception as e:
@@ -18813,10 +18918,17 @@ async def _sponsor_pay(addr: str, xrp: float) -> bool:
             return False
 
 
-async def _fund_testnet_wallet(addr: str, sponsor_xrp: float) -> bool:
-    """Fund one testnet address: sponsor Payment first, the faucet only when the sponsor cannot."""
-    if await _sponsor_pay(addr, sponsor_xrp):
+async def _fund_testnet_wallet(addr: str, sponsor_xrp: float, *, _ip_checked: bool = False) -> bool:
+    """Fund one testnet address: sponsor Payment first, the faucet only when the sponsor cannot. Over the caller's per-IP limit:
+    HTTP 429, nothing paid, no faucet. At the daily XRP cap: False, no faucet (the callers answer with their retryable 503).
+    The release signer top-up runs with `_sponsor_exempt` set and skips the per-IP limit and the XRP cap."""
+    exempt = _sponsor_exempt.get()
+    if not exempt and not _ip_checked:
+        _enforce_sponsor_ip_limit(1)
+    if await _sponsor_pay(addr, sponsor_xrp, exempt_cap=exempt):
         return True
+    if not exempt and _sponsor_cap_exceeded(sponsor_xrp):
+        return False                      # the cap is a stop, not a reason to send callers to the public faucet
     if time.time() < _faucet_next_ok_ts:
         return False                      # still backing off; do not hit the faucet
     return await _faucet_fund(addr)
@@ -18824,8 +18936,9 @@ async def _fund_testnet_wallet(addr: str, sponsor_xrp: float) -> bool:
 
 async def _fund_testnet_pair(buyer_addr: str, worker_addr: str) -> dict:
     """Fund buyer then worker, one at a time (the faucet allows one request at a time)."""
-    buyer_ok = await _fund_testnet_wallet(buyer_addr, TESTNET_SPONSOR_BUYER_XRP)
-    worker_ok = await _fund_testnet_wallet(worker_addr, TESTNET_SPONSOR_WORKER_XRP) if buyer_ok else False
+    _enforce_sponsor_ip_limit(2)          # before anything is paid, so a pair is never half funded by the limit
+    buyer_ok = await _fund_testnet_wallet(buyer_addr, TESTNET_SPONSOR_BUYER_XRP, _ip_checked=True)
+    worker_ok = await _fund_testnet_wallet(worker_addr, TESTNET_SPONSOR_WORKER_XRP, _ip_checked=True) if buyer_ok else False
     return {"buyer": buyer_ok, "worker": worker_ok, "retry_after": _faucet_retry_after()}
 
 
@@ -18864,7 +18977,12 @@ async def _check_testnet_signer() -> None:
         return
     if bal < TESTNET_SIGNER_MIN_XRP:
         logger.warning("Testnet release signer %s is unfunded (%.2f XRP). Funding it now.", addr, bal)
-        if await _fund_testnet_wallet(addr, 100):
+        _ex_tok = _sponsor_exempt.set(True)             # the release signer must be refillable even when the daily cap is hit
+        try:
+            _signer_funded = await _fund_testnet_wallet(addr, 100)
+        finally:
+            _sponsor_exempt.reset(_ex_tok)
+        if _signer_funded:
             await asyncio.sleep(6)
             bal = await _testnet_balance_xrp(client, addr) or 0.0
     ok = bal >= TESTNET_SIGNER_MIN_XRP
@@ -19321,7 +19439,11 @@ async def testnet_try_start(request: Request):
         worker_addr = _dca(worker_pub)
 
         # Fund both wallets — escrow destination must exist on ledger (tecNO_DST otherwise)
-        _fr = await _fund_testnet_pair(buyer_addr, worker_addr)
+        _ip_tok = _current_request_ip.set(raw_ip)
+        try:
+            _fr = await _fund_testnet_pair(buyer_addr, worker_addr)
+        finally:
+            _current_request_ip.reset(_ip_tok)
         if not _fr["buyer"] or not _fr["worker"]:
             raise _funding_failed_http(_fr["retry_after"])
 
