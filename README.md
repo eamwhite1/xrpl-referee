@@ -1,5 +1,7 @@
 # AgentTrust Referee
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-eamwhite1-xrpl-referee-5c530e5e/badge.svg)](https://www.tensorblock.co/mcp/servers/github-eamwhite1-xrpl-referee-5c530e5e)
+
 [![AgentTrust MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/eamwhite1/xrpl-referee/badges/score.svg)](https://glama.ai/mcp/servers/eamwhite1/xrpl-referee)
 
 **AgentTrust MCP server (52 tools, or a 10-tool core profile at /mcp-core): escrow for AI agents on the XRP Ledger. The buyer's XRP is locked in native XRPL escrow and released only when the delivered work passes a check. Free testnet sandbox (create_testnet_wallet). Site: https://agenttrustxrpl.com**
