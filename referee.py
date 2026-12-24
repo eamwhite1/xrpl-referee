@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.49"
+APP_VERSION = "7.0.50"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -19332,8 +19332,11 @@ async def testnet_demo(
     Rate-limited to 10 runs per real client IP per day. Semaphore(2) limits concurrency.
     Returns release_tx_hash (or pending + poll_url) and testnet.xrpl.org explorer links.
     """
-    # A1: real client IP = last X-Forwarded-For hop
-    raw_ip  = _client_ip(request)
+    return await _testnet_demo_for_ip(_client_ip(request), auto_submit, idempotency_key)     # A1: real client IP = last X-Forwarded-For hop
+
+
+async def _testnet_demo_for_ip(raw_ip: str, auto_submit: bool = True, idempotency_key: Optional[str] = None):
+    """The demo run behind POST /testnet/demo and the MCP try_testnet_demo tool, limited per caller IP (10 runs a day)."""
     ip_hash = hashlib.sha256(raw_ip.encode()).hexdigest()[:16]
     day_key = f"demo_{ip_hash}_{datetime.utcnow().date()}"
 

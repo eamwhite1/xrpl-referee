@@ -15,6 +15,12 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.50] - 2026-12-24
+### Fixed
+- The MCP `try_testnet_demo` tool ran the demo by calling the public `/testnet/demo` URL from the server, so every caller shared the server's own IP and the "10 demos per IP per day" limit was one budget for all MCP users. It now runs in-process with the caller's IP (set by the `/mcp` and `/mcp-core` dispatch), so the limit is per caller, and the sponsor per-IP limit sees the caller too. `POST /testnet/demo` behaves as before and shares the same counter. No tool name, description, parameter or annotation changed (T178)
+
+---
+
 ## [7.0.49] - 2026-12-24
 ### Added
 - Testnet sponsor daily XRP cap, `TESTNET_SPONSOR_DAILY_CAP_XRP` (default 5000; an unparsable, zero or negative value falls back to the default). A payment that would take the day's total over the cap is not made, and the public faucet is not used instead; callers get their usual retryable `funding_failed` 503. The payment-count cap and its faucet fallback are unchanged. The release signer top-up is exempt from the cap (T173)
