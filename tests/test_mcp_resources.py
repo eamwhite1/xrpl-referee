@@ -156,8 +156,11 @@ def test_t149_tools_list_is_unchanged_by_the_resources():
     # size on main too. 7.0.45 re-pinned this on purpose: evaluate_escrow_work gained three optional worker-signature
     # parameters and a longer evaluate_token description (the worker submit credential). 7.0.46 re-pinned it again for the reworded
     # "This tool doesn't sign or move funds" opening sentence on hire_and_pay, prepare_escrow and prepare_challenge_escrow; nothing else moved.
-    assert len(full) == 68_250 and hashlib.sha256(full.encode()).hexdigest() == "ef8fe898aecbdce358ea385b4293ccc88df4befcefb9b0f1446ed77e9d2fa754"
-    assert len(core) == 9_119 and hashlib.sha256(core.encode()).hexdigest() == "a4b6e5afa7db2097275e27eba20c7ff70bdb44315a6250599a7974e592a0cf02"
+    # 7.0.51 re-pinned it for the agent-card wording pass: get_rlusd_quote and get_dex_quote no longer say "Use before an RLUSD escrow",
+    # submit_escrow_transaction opens "...signed locally with its own XRPL key. Send only the signed blob.", request_escrow and
+    # recommend_release_conditions lost their em dashes. No name, parameter or annotation changed.
+    assert len(full) == 68_227 and hashlib.sha256(full.encode()).hexdigest() == "42c05ad197901abab920dfc5e261c078f9ac5b4905da7aad279a58946b8534ae"
+    assert len(core) == 9_106 and hashlib.sha256(core.encode()).hexdigest() == "e2ca8644fda86cb5a2441839f54e72487113642c74f949135dcec189bb063428"
 
 
 def test_t149_resources_are_registered_on_the_stdio_server_too():

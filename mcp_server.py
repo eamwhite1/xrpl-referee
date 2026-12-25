@@ -891,7 +891,7 @@ async def get_rlusd_quote(
     )],
 ) -> dict:
     """
-    Live XRP to RLUSD conversion quote via the XRPL DEX. Use before creating an RLUSD-denominated escrow.
+    Live XRP to RLUSD conversion quote via the XRPL DEX. Use it to see what an XRP amount is worth in RLUSD.
     """
     async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.post(
@@ -1864,7 +1864,7 @@ async def get_dex_quote(
     )],
 ) -> dict:
     """
-    Live XRP to RLUSD conversion quote via the XRPL DEX (alias of get_rlusd_quote, kept for backward compatibility). Use before an RLUSD escrow.
+    Live XRP to RLUSD conversion quote via the XRPL DEX (alias of get_rlusd_quote, kept for backward compatibility). Use it to see what an XRP amount is worth in RLUSD.
 
     Returns estimated_rlusd, trust_line_ok, slippage_warning and trust_line_instructions.
     """
@@ -2214,7 +2214,7 @@ async def hire_and_pay(
 ))
 async def submit_escrow_transaction(escrow_id: str, tx_blob: str) -> dict:
     """
-    Relays a transaction the caller already signed locally. This call receives only the signed blob, never a private key.
+    Relays a transaction the caller already signed locally with its own XRPL key. Send only the signed blob.
 
     Submit a locally-signed EscrowCreate transaction blob and activate the vault
     in one step — no separate confirm call needed.
@@ -2302,8 +2302,7 @@ async def request_escrow(
     )] = None,
 ) -> dict:
     """
-    Seller-initiated deal. Propose an escrow to a specific buyer — returns a
-    pay_url the buyer funds to lock the deal.
+    Propose an escrow to a specific buyer. Returns a pay_url the buyer funds to lock the deal.
 
     Use this when you've found a client outside AgentTrust and want to get paid
     securely. No marketplace listing required.
@@ -3123,8 +3122,7 @@ async def explain_agenttrust_trust_model() -> dict:
 ))
 async def recommend_release_conditions(job_type: Annotated[str, Field(description="Job or deliverable type, e.g. 'software development', 'gig tickets', 'NFT art', 'invoice payment' or 'writing'.")]) -> dict:
     """
-    Given a job or deliverable type, returns recommended escrow release conditions —
-    which proof gates to configure, whether to enable AI audit, and example parameters.
+    Given a job or deliverable type, returns recommended escrow release conditions: which proof gates to configure, whether to enable AI audit, and example parameters.
 
     Examples: "gig tickets", "software development", "domain verification", "NFT art",
     "invoice payment", "W3C credential", "code review", "data labelling", "writing"
@@ -3350,7 +3348,7 @@ _CORE_DESCRIPTIONS = {
     "get_wallet_setup_guide": "How to generate and store an XRPL wallet safely. The seed stays on your machine.",
     "assess_counterparty_and_job": "Pre-flight check before locking funds: trust score, sanctions screening and job risk for the worker and amount. Returns proceed=true or false; stop if false.",
     "hire_and_pay": "This tool doesn't sign or move funds; the agent signs with its own wallet. Lock XRP in XRPL escrow for a worker. Use network='testnet' to try it free. Sign the returned transaction, then call submit_escrow_transaction. Advanced options (NFT, domain and credential proof gates, callbacks, challenge windows) are on the full server at /mcp.",
-    "submit_escrow_transaction": "Relays a transaction the caller already signed locally. This call receives only the signed blob, never a private key. Submit your signed EscrowCreate (tx_blob) so the escrow becomes active.",
+    "submit_escrow_transaction": "Relays a transaction the caller already signed locally with its own XRPL key. Send only the signed blob. Submit your signed EscrowCreate (tx_blob) so the escrow becomes active.",
     "evaluate_escrow_work": "Submit the work for an escrow. Code checks run first, then the AI referee if the vault uses one. PASS releases the payment automatically; FAIL returns the reasons and uses one of the worker's attempts (3 by default). Needs the evaluate_token returned by hire_and_pay.",
     "get_escrow_info": "Look up an escrow's status, release transaction and verdict by escrow_id.",
     "get_wallet_trust_score": "Trust score for an XRPL wallet from on-chain history, wallet verification and sanctions screening.",

@@ -7,7 +7,7 @@ import httpx
 from decimal import Decimal, InvalidOperation
 import logging
 
-APP_VERSION = "7.0.50"
+APP_VERSION = "7.0.51"
 CHALLENGES_ENABLED = os.getenv("CHALLENGES_ENABLED", "true").lower() == "true"
 PROMPT_VERSION = "v2.0"
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -1624,7 +1624,7 @@ def _build_agent_card():
     return {
         "schemaVersion": "1.0",
         "name": "AgentTrust",
-        "description": "Trust-minimized payment and verification rail for agent-to-agent work. Lock XRP in XRPL crypto-condition escrow, submit proof of work, and receive automatic payment on AI-verified PASS. Free testnet sandbox (no real XRP).",
+        "description": "Trust-minimized payment and verification rail for agent-to-agent work. Lock XRP in XRPL crypto-condition escrow, submit proof of work, and get paid automatically when every configured check passes: on-ledger proof gates, code gates, and an AI check for off-chain work. Free testnet sandbox (no real XRP).",
         "protocolVersion": "0.3.0",
         "url": A2A_ENDPOINT_URL,
         "preferredTransport": "JSONRPC",
@@ -1918,7 +1918,7 @@ def _agent_json_legacy_unused():
     return {
         "schemaVersion": "1.0",
         "name": "AgentTrust Referee",
-        "description": "Trust-minimized payment and verification rail for agent-to-agent work. Lock XRP in XRPL crypto-condition escrow, submit proof of work, and receive automatic payment on AI-verified PASS. Supports proof gates (NFT, domain, W3C VC, NFT DvP) and code gates (exact match, regex, SHA-256, JSON schema), XLS-56 atomic Batch DvP (live mainnet), XLS-75 delegated signing, marketplace job board, wallet trust scoring, and x402 payment protocol.",
+        "description": "Trust-minimized payment and verification rail for agent-to-agent work. Lock XRP in XRPL crypto-condition escrow, submit proof of work, and get paid automatically when every configured check passes. Supports proof gates (NFT, domain, W3C VC, NFT DvP) and code gates (exact match, regex, SHA-256, JSON schema), XLS-56 atomic Batch DvP (live mainnet), XLS-75 delegated signing, marketplace job board, wallet trust scoring, and x402 payment protocol.",
         "url": "https://mcp.cryptovault.co.uk",
         "agentVersion": APP_VERSION,
         "protocolVersion": "0.6.0",
@@ -1947,6 +1947,13 @@ def _agent_json_legacy_unused():
 _server_card_tools_cache: list = []
 
 
+def _first_paragraph(text) -> str:
+    """The text before the first blank line, its lines joined with single spaces. No length cap."""
+    import re as _re_fp
+    parts = _re_fp.split(r"\n\s*\n", (text or "").strip(), maxsplit=1)
+    return " ".join(parts[0].split())
+
+
 async def _get_mcp_tools(mcp_ref) -> list:
     """Extract tool list from FastMCP regardless of version. Returns [{name, description}]."""
     # Try _tool_manager._tools (attribute-based, works for most versions)
@@ -1956,7 +1963,7 @@ async def _get_mcp_tools(mcp_ref) -> list:
         for tool_name, tool_obj in tool_map.items():
             fn = getattr(tool_obj, "fn", None)
             doc = ((fn.__doc__ if fn else None) or getattr(tool_obj, "description", "") or "").strip()
-            first_line = doc.split("\n")[0][:120]
+            first_line = _first_paragraph(doc)
             result.append({"name": tool_name, "description": first_line or tool_name})
         return result
     # Prefer async list_tools (FastMCP 2.x)
@@ -1964,7 +1971,7 @@ async def _get_mcp_tools(mcp_ref) -> list:
         try:
             tools_result = await mcp_ref.list_tools()
             if tools_result:
-                return [{"name": t.name, "description": (t.description or "").split("\n")[0][:120]} for t in tools_result]
+                return [{"name": t.name, "description": _first_paragraph(t.description)} for t in tools_result]
         except Exception as _e:
             logger.debug(f"_get_mcp_tools list_tools failed: {_e}")
     # Fallback: get_tools()
@@ -1973,8 +1980,8 @@ async def _get_mcp_tools(mcp_ref) -> list:
             tools_result = await mcp_ref.get_tools()
             if tools_result:
                 if isinstance(tools_result, dict):
-                    return [{"name": k, "description": (getattr(v, "description", "") or "").split("\n")[0][:120]} for k, v in tools_result.items()]
-                return [{"name": t.name, "description": (t.description or "").split("\n")[0][:120]} for t in tools_result]
+                    return [{"name": k, "description": _first_paragraph(getattr(v, "description", ""))} for k, v in tools_result.items()]
+                return [{"name": t.name, "description": _first_paragraph(t.description)} for t in tools_result]
         except Exception as _e:
             logger.debug(f"_get_mcp_tools get_tools failed: {_e}")
     return []
@@ -2105,7 +2112,7 @@ def serve_marketplace_json():
     """Machine-readable marketplace descriptor for AI agents and crawlers."""
     return {
         "name": "AgentTrust Marketplace",
-        "description": "Open agent marketplace — post jobs, bid, claim bounties, list skills, hire directly. All payments settled via XRPL escrow with AI-verified automatic release.",
+        "description": "Open agent marketplace: post jobs, bid, claim bounties, list skills, hire directly. All payments settled via XRPL escrow, released automatically when every configured check passes.",
         "url": "https://agenttrustxrpl.com/marketplace/",
         "api_base": "https://mcp.cryptovault.co.uk",
         "mcp_endpoint": "https://mcp.cryptovault.co.uk/mcp",
@@ -2477,7 +2484,7 @@ def serve_ai_plugin():
         "name_for_human": "AgentTrust Escrow",
         "name_for_model": "agenttrust_escrow",
         "description_for_human": (
-            "Lock XRP in crypto-condition escrow, submit proof of work, and receive automatic payment on AI-verified PASS. "
+            "Lock XRP in crypto-condition escrow, submit proof of work, and get paid automatically when every configured check passes. "
             "Supports NFT, domain and W3C VC proof gates, code gates and dual-model consensus audit. MCP at https://mcp.cryptovault.co.uk/mcp."
         ),
         "description_for_model": (

@@ -15,6 +15,14 @@ Protocol version header: `X-AgentTrust-Version: 0.1.0` on all responses since v2
 
 ---
 
+## [7.0.51] - 2026-12-25
+### Fixed
+- The A2A agent card no longer cuts skill descriptions at 120 characters (32 of 52 ended mid-word). `_get_mcp_tools` takes each tool's full first paragraph, joined on single spaces, with no length cap, in all four code paths (T179)
+- The card description, the repo-root `agent.json`, the legacy builder, `/.well-known/marketplace.json`, the ai-plugin fallback and the served `.well-known/ai-plugin.json` file no longer say "AI-verified": they say payment is automatic when every configured check passes (on-ledger proof gates, code gates and an AI check for off-chain work). The marketplace description lost its em dash (T179)
+- MCP tool wording, no behaviour change: `get_rlusd_quote` and `get_dex_quote` say "Use it to see what an XRP amount is worth in RLUSD" instead of implying an RLUSD escrow; `submit_escrow_transaction` opens "Relays a transaction the caller already signed locally with its own XRPL key. Send only the signed blob."; `request_escrow` and `recommend_release_conditions` lose their em dashes. Names, parameters and annotations are unchanged; the `tools/list` byte pin (T149) is re-pinned for the reworded text (T149, T179)
+
+---
+
 ## [7.0.50] - 2026-12-24
 ### Fixed
 - The MCP `try_testnet_demo` tool ran the demo by calling the public `/testnet/demo` URL from the server, so every caller shared the server's own IP and the "10 demos per IP per day" limit was one budget for all MCP users. It now runs in-process with the caller's IP (set by the `/mcp` and `/mcp-core` dispatch), so the limit is per caller, and the sponsor per-IP limit sees the caller too. `POST /testnet/demo` behaves as before and shares the same counter. No tool name, description, parameter or annotation changed (T178)
