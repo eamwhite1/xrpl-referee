@@ -4,7 +4,7 @@ import asyncio
 import mcp_server as M
 
 UNSIGNED = "This tool doesn't sign or move funds; the agent signs with its own wallet."
-RELAY = "Relays a transaction the caller already signed locally. This call receives only the signed blob, never a private key."
+RELAY = "Relays a transaction the caller already signed locally with its own XRPL key. Send only the signed blob."
 
 
 def _tools(server):
